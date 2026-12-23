@@ -17,7 +17,9 @@ class ReconcileCreatorWithdrawals extends Command
         $items = CreatorWithdrawalRequest::query()
             ->where('status', CreatorWithdrawalRequest::STATUS_PROCESSING)
             ->where('gateway_used', 'iotec')
-            ->whereNotNull('gateway_reference')
+            ->where(function ($query): void {
+                $query->whereNotNull('external_id')->orWhereNotNull('gateway_reference');
+            })
             ->where(function ($query) {
                 $query->whereNull('last_reconciled_at')
                     ->orWhere('last_reconciled_at', '<=', now()->subMinutes(5));

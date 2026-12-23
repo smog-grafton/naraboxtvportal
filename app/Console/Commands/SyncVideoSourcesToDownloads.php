@@ -84,6 +84,12 @@ class SyncVideoSourcesToDownloads extends Command
                 ->first();
 
             if ($existing) {
+                // Older download rows predate storage_target_key. Carry the
+                // authoritative source identity forward so authorization does
+                // not have to guess among buckets sharing an endpoint.
+                if (! $existing->storage_target_key && $videoSource->storage_target_key) {
+                    $existing->update(['storage_target_key' => $videoSource->storage_target_key]);
+                }
                 $skipped++;
                 continue;
             }
@@ -100,6 +106,7 @@ class SyncVideoSourcesToDownloads extends Command
                 'file_size' => $videoSource->file_size,
                 'label' => ($videoSource->quality ?: 'auto') . ' ' . strtoupper($downloadFormat ?: 'mp4'),
                 'is_active' => $videoSource->is_active,
+                'storage_target_key' => $videoSource->storage_target_key,
             ]);
 
             $synced++;

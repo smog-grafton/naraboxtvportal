@@ -17,7 +17,7 @@ class SyncTelescopeVideoSources extends Command
     public function handle(TelescopeImportService $telescope): int
     {
         $query = VideoSource::query()
-            ->where('type', 'telescope')
+            ->whereIn('type', ['telescope', 'telescope_remote_url'])
             ->whereNotNull('processing_job_id');
 
         if ($sourceId = $this->argument('video_source_id')) {

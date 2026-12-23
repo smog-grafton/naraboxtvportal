@@ -308,6 +308,7 @@ class MediaSourceSelectionService
             ?: match ($source->type) {
                 'nbx-engine', 'tele_ob' => 'nbx',
                 'contabo_object_storage' => 'contabo',
+                'telescope' => 'telescope',
                 'bunny_stream' => 'bunny',
                 default => 'legacy',
             };

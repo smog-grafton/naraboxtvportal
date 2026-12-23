@@ -11,6 +11,18 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 
 class SendPaymentCommunications implements ShouldQueue
 {
+    public int $tries = 3;
+
+    public function viaConnection(): string
+    {
+        return (string) config('queue.priorities.connections.communications', 'database-communications');
+    }
+
+    public function viaQueue(): string
+    {
+        return (string) config('queue.priorities.communications', 'communications');
+    }
+
     public function handleSuccess(PaymentSucceeded $event): void
     {
         $transaction = $event->transaction->loadMissing('user', 'subscriptionPlan', 'transactionable', 'paymentGateway');
@@ -28,7 +40,7 @@ class SendPaymentCommunications implements ShouldQueue
         };
 
         $title = $transaction->transactionable?->title ?? $transaction->subscriptionPlan?->name;
-        $watchUrl = rtrim((string) config('app.url'), '/') . '/';
+        $watchUrl = rtrim((string) config('app.url'), '/').'/';
 
         app(CommunicationService::class)->queueTemplatedEmail(
             to: $user->email,

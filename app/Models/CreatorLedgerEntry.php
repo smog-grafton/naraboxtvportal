@@ -23,4 +23,9 @@ class CreatorLedgerEntry extends Model
     {
         return $this->belongsTo(CreatorWallet::class);
     }
+
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
 }

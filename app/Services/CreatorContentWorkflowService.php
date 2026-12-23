@@ -171,7 +171,7 @@ class CreatorContentWorkflowService
             $content->forceFill([
                 'editorial_status' => 'submitted_for_review',
                 'publication_status' => $publication,
-                'publish_status' => 'pending_review',
+                ...$this->publishStatus($content, 'pending_review'),
                 'submitted_for_review_at' => now(),
                 'is_active' => false,
             ])->save();
@@ -186,9 +186,7 @@ class CreatorContentWorkflowService
             $this->audit->record('creator.content_submitted_for_review', $user, $user, $content, [], [
                 'publish_after_approval' => $publishAfterApproval,
             ]);
-            $actionUrl = $content instanceof Movie
-                ? "/creator/movies/{$content->getKey()}"
-                : "/creator/tv-shows/{$content->getKey()}";
+            $actionUrl = $this->workspaceUrl($content);
             $this->communications->notify(
                 $user,
                 'creator-content:'.class_basename($content).":{$content->getKey()}:submitted:".$content->updated_at?->timestamp,
@@ -223,13 +221,13 @@ class CreatorContentWorkflowService
                 'moderation_notes' => $creatorMessage,
                 'approved_by' => $decision === 'approved' ? $admin->id : null,
                 'approved_at' => $decision === 'approved' ? now() : null,
-                'publish_status' => $decision === 'approved' ? 'approved' : $decision,
+                ...$this->publishStatus($content, $decision),
             ];
 
             if ($decision === 'approved' && $content->publication_status === 'publish_after_approval') {
                 $updates = array_merge($updates, [
                     'publication_status' => 'published',
-                    'publish_status' => 'published',
+                    ...$this->publishStatus($content, 'published'),
                     'published_by' => $admin->id,
                     'published_at' => now(),
                     'is_active' => true,
@@ -273,11 +271,7 @@ class CreatorContentWorkflowService
                 ];
                 $creator = $content->submittingUser;
                 if ($creator) {
-                    $actionUrl = $content instanceof Movie
-                        ? "/creator/movies/{$content->getKey()}"
-                        : ($content instanceof TVShow
-                            ? "/creator/tv-shows/{$content->getKey()}"
-                            : '/creator/processing');
+                    $actionUrl = $this->workspaceUrl($content);
                     $template = match (true) {
                         $decision === 'approved' && $content->is_active => 'creator_content_published',
                         $decision === 'approved' => 'creator_content_approved',
@@ -341,6 +335,22 @@ class CreatorContentWorkflowService
             ]);
             $this->audit->record('creator.content_owner_reassigned', $admin, $content->submittingUser, $content, $previous, $new);
         });
+    }
+
+    /** Episodes carry the newer status columns only; movies and shows still mirror them in publish_status. */
+    private function publishStatus(Model $content, string $status): array
+    {
+        return $content instanceof Episode ? [] : ['publish_status' => $status];
+    }
+
+    private function workspaceUrl(Model $content): string
+    {
+        return match (true) {
+            $content instanceof Movie => "/creator/movies/{$content->getKey()}",
+            $content instanceof TVShow => "/creator/tv-shows/{$content->getKey()}",
+            $content instanceof Episode && $content->season?->tv_show_id => "/creator/tv-shows/{$content->season->tv_show_id}/seasons",
+            default => '/creator/processing',
+        };
     }
 
     private function isComplete(Model $content): bool

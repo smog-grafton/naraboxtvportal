@@ -7,6 +7,7 @@ use App\Models\ArticleBlock;
 use App\Models\Movie;
 use App\Models\TVShow;
 use App\Models\VJ;
+use App\Services\Media\PlaybackUrlResolver;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
@@ -58,7 +59,7 @@ class EditorialArticlePresenter
             'content' => $article->relationLoaded('blocks')
                 ? $this->legacyContent($article->blocks)
                 : null,
-            'videoUrl' => app(LegacyCdnUrlResolver::class)->resolve($article->video_url),
+            'videoUrl' => app(PlaybackUrlResolver::class)->resolve(app(LegacyCdnUrlResolver::class)->resolve($article->video_url)),
             'pros' => array_values(array_filter($article->pros ?? [])),
             'cons' => array_values(array_filter($article->cons ?? [])),
             'relatedMovie' => $this->moviePayload($article->movie),
@@ -69,7 +70,7 @@ class EditorialArticlePresenter
                 'title' => Str::limit($seoTitle, 60, '...'),
                 'description' => Str::limit(strip_tags((string) $seoDescription), 160, '...'),
                 'ogImage' => $ogImage,
-                'canonical' => $this->frontendBaseUrl() . '/news/' . ($article->slug ?: $article->id),
+                'canonical' => $this->frontendBaseUrl().'/news/'.($article->slug ?: $article->id),
                 'schemaType' => $this->schemaType($article),
                 'authorUrl' => $this->authorProfile($article)['url'] ?? null,
             ],
@@ -232,7 +233,7 @@ class EditorialArticlePresenter
             'thumbnail' => $this->imageUrl($movie->thumbnail),
             'backdrop' => $this->imageUrl($movie->backdrop),
             'rating' => $movie->rating !== null ? (float) $movie->rating : null,
-            'url' => $this->frontendBaseUrl() . '/movies/' . ($movie->slug ?: $movie->id),
+            'url' => $this->frontendBaseUrl().'/movies/'.($movie->slug ?: $movie->id),
         ];
     }
 
@@ -249,7 +250,7 @@ class EditorialArticlePresenter
             'thumbnail' => $this->imageUrl($tvShow->thumbnail),
             'backdrop' => $this->imageUrl($tvShow->backdrop),
             'rating' => $tvShow->rating !== null ? (float) $tvShow->rating : null,
-            'url' => $this->frontendBaseUrl() . '/tv-shows/' . ($tvShow->slug ?: $tvShow->id),
+            'url' => $this->frontendBaseUrl().'/tv-shows/'.($tvShow->slug ?: $tvShow->id),
         ];
     }
 
@@ -266,7 +267,7 @@ class EditorialArticlePresenter
             'image' => $this->imageUrl($vj->image),
             'banner' => $this->imageUrl($vj->banner),
             'bio' => $vj->bio,
-            'url' => $this->frontendBaseUrl() . '/vjs/' . ($vj->slug ?: $vj->id),
+            'url' => $this->frontendBaseUrl().'/vjs/'.($vj->slug ?: $vj->id),
         ];
     }
 
@@ -280,7 +281,7 @@ class EditorialArticlePresenter
             return $path;
         }
 
-        return asset('storage/' . ltrim($path, '/'));
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 
     private function displayDate(?CarbonInterface $date): ?string

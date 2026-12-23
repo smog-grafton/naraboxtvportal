@@ -5,8 +5,12 @@ namespace App\Services;
 use App\Services\Storage\StorageTarget;
 use App\Services\Storage\StorageTargetRegistry;
 use App\Services\Storage\StorageUsageService;
+use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Psr\Http\Message\ResponseInterface;
+use RuntimeException;
 
 /**
  * Direct-upload/fetch/URL-generation gateway for ONE Contabo storage target.
@@ -26,14 +30,16 @@ class ContaboObjectStorageService
     public function __construct(
         private readonly StorageTargetRegistry $registry,
         private readonly StorageUsageService $usageService,
+        private readonly MediaFileValidationService $mediaValidator,
         ?string $targetKey = null,
+        private readonly ?ClientInterface $httpClient = null,
     ) {
         $this->target = $this->registry->findOrFail($this->registry->normalizeStoredKey($targetKey));
     }
 
     public function forTarget(string $targetKey): self
     {
-        return new self($this->registry, $this->usageService, $targetKey);
+        return new self($this->registry, $this->usageService, $this->mediaValidator, $targetKey, $this->httpClient);
     }
 
     public function target(): StorageTarget
@@ -48,12 +54,15 @@ class ContaboObjectStorageService
 
     public function isConfigured(): bool
     {
+        if (! $this->target->enabled) {
+            return false;
+        }
+
         $this->ensureRuntimeDiskCredentials();
 
         $disk = config('filesystems.disks.'.$this->diskName(), []);
 
-        return $this->target->enabled
-            && filled($disk['key'] ?? null)
+        return filled($disk['key'] ?? null)
             && filled($disk['secret'] ?? null)
             && filled($disk['bucket'] ?? null)
             && filled($disk['endpoint'] ?? null);
@@ -125,48 +134,117 @@ class ContaboObjectStorageService
 
     public function isContaboPublicUrl(string $url): bool
     {
-        $normalized = rtrim(trim($url), '/');
-        $base = $this->publicBaseUrl();
-        if ($normalized === $base || str_starts_with($normalized, $base.'/')) {
-            return true;
-        }
-
-        $urlHost = strtolower((string) parse_url($normalized, PHP_URL_HOST));
-        $endpointHost = strtolower((string) parse_url($this->endpoint(), PHP_URL_HOST));
-        if ($urlHost === '' || $endpointHost === '' || $urlHost !== $endpointHost) {
-            return false;
-        }
-
-        $firstSegment = explode('/', trim((string) parse_url($normalized, PHP_URL_PATH), '/'))[0] ?? '';
-        $bucket = $this->bucket();
-
-        return $firstSegment === $bucket || str_ends_with($firstSegment, ':'.$bucket);
+        return $this->rawObjectKeyFromPublicUrl($url) !== null;
     }
 
     public function objectKeyFromPublicUrl(string $url): ?string
     {
-        if (! $this->isContaboPublicUrl($url)) {
+        $key = $this->rawObjectKeyFromPublicUrl($url);
+        if ($key === null || $key === '') {
             return null;
         }
 
-        $base = $this->publicBaseUrl();
-        if (rtrim(trim($url), '/') === $base || str_starts_with(trim($url), $base.'/')) {
-            $key = ltrim(substr(trim($url), strlen($base)), '/');
+        // Query strings/fragments are deliberately excluded by parse_url().
+        // Decode each path segment exactly once so URL-encoded filenames and
+        // spaces retain their original S3 key without changing separators.
+        $decoded = implode('/', array_map('rawurldecode', explode('/', $key)));
 
-            return $key !== '' ? rawurldecode($key) : null;
-        }
+        return $decoded !== '' && ! str_contains($decoded, "\0") ? $decoded : null;
+    }
 
-        $segments = array_values(array_filter(explode('/', trim((string) parse_url($url, PHP_URL_PATH), '/'))));
-        if ($segments === []) {
+    /**
+     * Returns the un-decoded object path when the URL belongs to this exact
+     * bucket, or null when it is a different bucket/provider. The empty string
+     * is a recognised target root and is converted to null by the public key
+     * method above.
+     */
+    private function rawObjectKeyFromPublicUrl(string $url): ?string
+    {
+        $urlParts = $this->parsedHttpUrl($url);
+        if ($urlParts === null) {
             return null;
         }
-        $bucket = $this->bucket();
-        if ($segments[0] === $bucket || str_ends_with($segments[0], ':'.$bucket)) {
-            array_shift($segments);
-        }
-        $key = implode('/', $segments);
 
-        return $key !== '' ? rawurldecode($key) : null;
+        // A configured public/CDN base is authoritative, including custom
+        // domains that do not resemble the S3 endpoint at all.
+        $publicBase = $this->parsedHttpUrl($this->publicBaseUrl());
+        if ($publicBase !== null && $this->sameAuthority($urlParts, $publicBase)) {
+            $basePath = rtrim((string) ($publicBase['path'] ?? ''), '/');
+            $urlPath = (string) ($urlParts['path'] ?? '');
+            if ($basePath === '') {
+                return ltrim($urlPath, '/');
+            }
+            if ($urlPath === $basePath) {
+                return '';
+            }
+            if (str_starts_with($urlPath, $basePath.'/')) {
+                return ltrim(substr($urlPath, strlen($basePath)), '/');
+            }
+        }
+
+        $endpoint = $this->parsedHttpUrl($this->endpoint());
+        if ($endpoint === null) {
+            return null;
+        }
+
+        $urlPath = ltrim((string) ($urlParts['path'] ?? ''), '/');
+        if ($this->sameAuthority($urlParts, $endpoint)) {
+            $segments = explode('/', $urlPath);
+            $first = rawurldecode($segments[0] ?? '');
+            $bucket = $this->bucket();
+            if ($first === $bucket || str_ends_with($first, ':'.$bucket)) {
+                return implode('/', array_slice($segments, 1));
+            }
+        }
+
+        // Support standard virtual-host S3 addresses while keeping bucket
+        // matching exact. A shared Contabo endpoint alone never proves bucket
+        // ownership.
+        $endpointHost = strtolower((string) ($endpoint['host'] ?? ''));
+        $virtualHost = strtolower($this->bucket().'.'.$endpointHost);
+        if (strtolower((string) ($urlParts['host'] ?? '')) === $virtualHost
+            && $this->samePort($urlParts, $endpoint)) {
+            return $urlPath;
+        }
+
+        return null;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function parsedHttpUrl(string $url): ?array
+    {
+        $parts = parse_url(trim($url));
+        if (! is_array($parts)
+            || ! in_array(strtolower((string) ($parts['scheme'] ?? '')), ['http', 'https'], true)
+            || ! is_string($parts['host'] ?? null)
+            || $parts['host'] === ''
+            || isset($parts['user']) || isset($parts['pass'])) {
+            return null;
+        }
+
+        $parts['host'] = strtolower($parts['host']);
+        $parts['path'] = '/'.ltrim((string) ($parts['path'] ?? ''), '/');
+        if ($parts['path'] === '/') {
+            $parts['path'] = '';
+        }
+
+        return $parts;
+    }
+
+    /** @param array<string, mixed> $left @param array<string, mixed> $right */
+    private function sameAuthority(array $left, array $right): bool
+    {
+        return strtolower((string) ($left['host'] ?? '')) === strtolower((string) ($right['host'] ?? ''))
+            && $this->samePort($left, $right);
+    }
+
+    /** @param array<string, mixed> $left @param array<string, mixed> $right */
+    private function samePort(array $left, array $right): bool
+    {
+        $leftPort = $left['port'] ?? (strtolower((string) ($left['scheme'] ?? 'https')) === 'http' ? 80 : 443);
+        $rightPort = $right['port'] ?? (strtolower((string) ($right['scheme'] ?? 'https')) === 'http' ? 80 : 443);
+
+        return (int) $leftPort === (int) $rightPort;
     }
 
     public function publicUrl(string $key): string
@@ -211,7 +289,7 @@ class ContaboObjectStorageService
     }
 
     /**
-     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, error?: string|null}
+     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, inspection?: array<string, mixed>, error?: string|null}
      */
     public function uploadLocalFile(string $absolutePath, string $filename, array $context = []): array
     {
@@ -238,49 +316,20 @@ class ContaboObjectStorageService
             isset($context['format']) ? (string) $context['format'] : null
         );
 
-        $stream = fopen($absolutePath, 'rb');
-
-        if ($stream === false) {
-            return [
-                'ok' => false,
-                'error' => 'Unable to open the source file for upload.',
-            ];
-        }
-
         try {
-            $options = $this->target->provider === 'cloudflare_r2'
-                ? []
-                : ['visibility' => (string) config('services.contabo_object_storage.visibility', 'public')];
-            $stored = Storage::disk($this->diskName())->put($key, $stream, $options);
-        } finally {
-            if (is_resource($stream)) {
-                fclose($stream);
-            }
-        }
+            $inspection = $this->inspectLocalMedia($absolutePath);
 
-        if (! $stored) {
+            return $this->storeLocalFile($absolutePath, $key, $inspection);
+        } catch (\Throwable $exception) {
             return [
                 'ok' => false,
-                'error' => $this->target->label.' upload failed.',
+                'error' => 'Media upload rejected: '.$exception->getMessage(),
             ];
         }
-
-        $fileSize = filesize($absolutePath) ?: 0;
-        if ($fileSize > 0) {
-            $this->usageService->recordUpload($this->target->key, $fileSize);
-        }
-
-        return [
-            'ok' => true,
-            'key' => $key,
-            'public_url' => $this->publicUrl($key),
-            'file_size' => $fileSize ?: null,
-            'error' => null,
-        ];
     }
 
     /**
-     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, error?: string|null}
+     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, inspection?: array<string, mixed>, error?: string|null}
      */
     public function fetchUrlToBucket(
         string $sourceUrl,
@@ -291,13 +340,7 @@ class ContaboObjectStorageService
         string $format = 'auto'
     ): array {
         if ($this->isContaboPublicUrl($sourceUrl)) {
-            return [
-                'ok' => true,
-                'key' => $this->objectKeyFromPublicUrl($sourceUrl),
-                'public_url' => $sourceUrl,
-                'file_size' => null,
-                'error' => null,
-            ];
+            return $this->validateExistingObject($sourceUrl);
         }
 
         if (! $this->isConfigured()) {
@@ -308,7 +351,7 @@ class ContaboObjectStorageService
         }
 
         try {
-            $client = new \GuzzleHttp\Client([
+            $client = $this->httpClient ?? new Client([
                 'connect_timeout' => (int) config('services.contabo_object_storage.connect_timeout', 30),
                 'timeout' => (int) config('services.contabo_object_storage.timeout', 1200),
             ]);
@@ -316,6 +359,7 @@ class ContaboObjectStorageService
             $response = $client->request('GET', $sourceUrl, [
                 'stream' => true,
                 'http_errors' => false,
+                'decode_content' => false,
             ]);
 
             $statusCode = $response->getStatusCode();
@@ -341,53 +385,237 @@ class ContaboObjectStorageService
                 $response->getHeaderLine('Content-Disposition')
             );
             $key = $this->buildObjectKey($filename, $assetType, $sourceableType, $sourceableId, $quality, $format);
-            $body = $response->getBody();
-            $resource = $body->detach();
-
-            if (! is_resource($resource)) {
-                return [
-                    'ok' => false,
-                    'error' => 'Remote video response could not be streamed.',
-                ];
-            }
+            $temporaryPath = $this->downloadToTemporaryFile($response);
 
             try {
-                $options = $this->target->provider === 'cloudflare_r2'
-                    ? []
-                    : ['visibility' => (string) config('services.contabo_object_storage.visibility', 'public')];
-                $stored = Storage::disk($this->diskName())->put($key, $resource, $options);
+                $actualBytes = filesize($temporaryPath);
+                $expectedHeader = trim($response->getHeaderLine('Content-Length'));
+                $expectedBytes = is_numeric($expectedHeader) ? (int) $expectedHeader : null;
+
+                if (! is_int($actualBytes) || $actualBytes <= 0) {
+                    throw new RuntimeException('The remote download produced an empty file.');
+                }
+                $minimumBytes = max(0, (int) config('services.contabo_object_storage.min_fetch_bytes', 262144));
+                if ($actualBytes < $minimumBytes) {
+                    throw new RuntimeException(
+                        "The remote download produced only {$actualBytes} bytes; at least {$minimumBytes} bytes are required."
+                    );
+                }
+                if ($expectedBytes !== null && $expectedBytes !== $actualBytes) {
+                    throw new RuntimeException(
+                        "The remote download is incomplete: received {$actualBytes} of {$expectedBytes} bytes."
+                    );
+                }
+
+                $inspection = $this->inspectLocalMedia($temporaryPath);
+
+                return $this->storeLocalFile($temporaryPath, $key, $inspection);
             } finally {
-                if (is_resource($resource)) {
-                    fclose($resource);
+                if (is_file($temporaryPath)) {
+                    @unlink($temporaryPath);
                 }
             }
-
-            if (! $stored) {
-                return [
-                    'ok' => false,
-                    'error' => $this->target->label.' upload failed.',
-                ];
-            }
-
-            $contentLength = $response->getHeaderLine('Content-Length');
-            $uploadedBytes = is_numeric($contentLength) ? (int) $contentLength : 0;
-            if ($uploadedBytes > 0) {
-                $this->usageService->recordUpload($this->target->key, $uploadedBytes);
-            }
-
-            return [
-                'ok' => true,
-                'key' => $key,
-                'public_url' => $this->publicUrl($key),
-                'file_size' => $uploadedBytes ?: null,
-                'error' => null,
-            ];
         } catch (\Throwable $exception) {
             return [
                 'ok' => false,
                 'error' => 'Remote video fetch failed: '.$exception->getMessage(),
             ];
         }
+    }
+
+    /**
+     * @param  array<string, mixed>  $inspection
+     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, inspection?: array<string, mixed>, error?: string|null}
+     */
+    private function storeLocalFile(string $path, string $key, array $inspection): array
+    {
+        $fileSize = filesize($path);
+        if (! is_int($fileSize) || $fileSize <= 0) {
+            throw new RuntimeException('The media file disappeared before upload.');
+        }
+
+        $stream = fopen($path, 'rb');
+        if ($stream === false) {
+            throw new RuntimeException('Unable to open the media file for upload.');
+        }
+
+        $disk = Storage::disk($this->diskName());
+        $stored = false;
+
+        try {
+            $options = ['ContentType' => $this->contentTypeForKey($key)];
+            if ($this->target->provider !== 'cloudflare_r2') {
+                $options['visibility'] = (string) config('services.contabo_object_storage.visibility', 'public');
+            }
+            $stored = $disk->put($key, $stream, $options);
+        } finally {
+            fclose($stream);
+        }
+
+        if (! $stored) {
+            throw new RuntimeException($this->target->label.' upload failed.');
+        }
+
+        try {
+            $storedBytes = $disk->size($key);
+            if ((int) $storedBytes !== $fileSize) {
+                throw new RuntimeException(
+                    "Uploaded object size mismatch: object storage reports {$storedBytes} bytes; expected {$fileSize}."
+                );
+            }
+        } catch (\Throwable $exception) {
+            try {
+                $disk->delete($key);
+            } catch (\Throwable) {
+                // Preserve the original verification error. The exact key is
+                // included in storage logs and can be cleaned up manually.
+            }
+
+            throw $exception;
+        }
+
+        $this->usageService->recordUpload($this->target->key, $fileSize);
+
+        return [
+            'ok' => true,
+            'key' => $key,
+            'public_url' => $this->publicUrl($key),
+            'file_size' => $fileSize,
+            'inspection' => $inspection,
+            'error' => null,
+        ];
+    }
+
+    private function downloadToTemporaryFile(ResponseInterface $response): string
+    {
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'narabox-media-');
+        if (! is_string($temporaryPath) || $temporaryPath === '') {
+            throw new RuntimeException('Unable to allocate a temporary file for the remote video.');
+        }
+
+        $output = fopen($temporaryPath, 'wb');
+        if ($output === false) {
+            @unlink($temporaryPath);
+            throw new RuntimeException('Unable to open the temporary media file for writing.');
+        }
+
+        $body = $response->getBody();
+
+        try {
+            while (! $body->eof()) {
+                $chunk = $body->read(1024 * 1024);
+                if ($chunk === '') {
+                    if ($body->eof()) {
+                        break;
+                    }
+
+                    throw new RuntimeException('The remote video stream stopped before reaching EOF.');
+                }
+
+                $remaining = $chunk;
+                while ($remaining !== '') {
+                    $written = fwrite($output, $remaining);
+                    if ($written === false || $written === 0) {
+                        throw new RuntimeException('Writing the remote video to the temporary file failed.');
+                    }
+                    $remaining = substr($remaining, $written);
+                }
+            }
+        } catch (\Throwable $exception) {
+            fclose($output);
+            @unlink($temporaryPath);
+            throw $exception;
+        }
+
+        fclose($output);
+
+        return $temporaryPath;
+    }
+
+    /**
+     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, inspection?: array<string, mixed>, error?: string|null}
+     */
+    public function validateExistingObject(string $sourceUrl): array
+    {
+        if (! $this->isConfigured()) {
+            return ['ok' => false, 'error' => $this->configurationError()];
+        }
+
+        try {
+            $key = $this->objectKeyFromPublicUrl($sourceUrl);
+            if ($key === null || ! Storage::disk($this->diskName())->exists($key)) {
+                throw new RuntimeException('The referenced object does not exist on the selected storage target.');
+            }
+
+            $fileSize = (int) Storage::disk($this->diskName())->size($key);
+            $minimumBytes = max(0, (int) config('services.contabo_object_storage.min_fetch_bytes', 262144));
+            if ($fileSize < $minimumBytes) {
+                throw new RuntimeException("The referenced object is only {$fileSize} bytes and is not a complete video.");
+            }
+
+            $inspection = $this->mediaValidationEnabled()
+                ? $this->mediaValidator->inspectRemote(
+                    $sourceUrl,
+                    (bool) config('services.contabo_object_storage.require_playback_compatibility', false),
+                )
+                : [];
+            $probeSize = isset($inspection['probe_size_bytes']) ? (int) $inspection['probe_size_bytes'] : null;
+            if ($probeSize !== null && $probeSize > 0 && $probeSize !== $fileSize) {
+                throw new RuntimeException(
+                    "The public media response reports {$probeSize} bytes, but object storage reports {$fileSize} bytes."
+                );
+            }
+
+            return [
+                'ok' => true,
+                'key' => $key,
+                'public_url' => $sourceUrl,
+                'file_size' => $fileSize,
+                'inspection' => $inspection,
+                'error' => null,
+            ];
+        } catch (\Throwable $exception) {
+            return [
+                'ok' => false,
+                'error' => 'Existing media object rejected: '.$exception->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * FFprobe validation is optional so shared-hosting workers can transfer
+     * objects without a local media binary. Transfer and stored-size checks
+     * remain active regardless of this setting.
+     *
+     * @return array<string, mixed>
+     */
+    private function inspectLocalMedia(string $path): array
+    {
+        if (! $this->mediaValidationEnabled()) {
+            return [];
+        }
+
+        return $this->mediaValidator->inspectLocal(
+            $path,
+            (bool) config('services.contabo_object_storage.require_playback_compatibility', false),
+        );
+    }
+
+    private function mediaValidationEnabled(): bool
+    {
+        return (bool) config('services.contabo_object_storage.validate_media', false);
+    }
+
+    private function contentTypeForKey(string $key): string
+    {
+        return match (strtolower((string) pathinfo($key, PATHINFO_EXTENSION))) {
+            'mp4', 'm4v', 'mov' => 'video/mp4',
+            'webm' => 'video/webm',
+            'mkv' => 'video/x-matroska',
+            'm3u8' => 'application/vnd.apple.mpegurl',
+            'ts' => 'video/mp2t',
+            default => 'application/octet-stream',
+        };
     }
 
     /**
@@ -418,6 +646,14 @@ class ContaboObjectStorageService
         $disk = config('filesystems.disks.'.$diskName, []);
 
         if (filled($disk['key'] ?? null) && filled($disk['secret'] ?? null)) {
+            return;
+        }
+
+        // Contabo API discovery belongs only to the historical primary
+        // target. Secondary/managed targets can have different credentials;
+        // copying a primary key into them causes confusing failures and can
+        // accidentally broaden access between buckets.
+        if ($this->target->key !== $this->registry->legacyKey()) {
             return;
         }
 

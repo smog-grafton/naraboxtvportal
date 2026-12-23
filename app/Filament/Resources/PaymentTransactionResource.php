@@ -4,10 +4,10 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\PaymentTransactionResource\Pages;
 use App\Models\PaymentTransaction;
-use App\Services\PawaPayService;
-use App\Services\PaymentApprovalService;
 use App\Models\ProtectedPayer;
 use App\Services\AccountSecurityService;
+use App\Services\PawaPayService;
+use App\Services\PaymentApprovalService;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Notifications\Notification;
@@ -20,11 +20,17 @@ class PaymentTransactionResource extends Resource
     protected static ?string $model = PaymentTransaction::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-currency-dollar';
+
     protected static ?string $navigationLabel = 'Transactions';
+
     protected static ?string $modelLabel = 'Transaction';
+
     protected static ?string $pluralModelLabel = 'Transactions';
+
     protected static ?string $navigationGroup = 'Payment Management';
+
     protected static ?int $navigationSort = 3;
+
     protected static bool $shouldRegisterNavigation = true;
 
     public static function form(Form $form): Form
@@ -74,6 +80,10 @@ class PaymentTransactionResource extends Resource
                             \App\Services\PaymentApprovalService::approveTransaction($record->fresh());
                         }
                     }),
+                Forms\Components\TextInput::make('local_status')->label('NaraBox State')->disabled()->dehydrated(false),
+                Forms\Components\TextInput::make('provider_status')->label('Provider Status')->disabled()->dehydrated(false),
+                Forms\Components\TextInput::make('provider_status_code')->label('Provider Status Code')->disabled()->dehydrated(false),
+                Forms\Components\TextInput::make('provider_status_message')->label('Provider Status Message')->disabled()->dehydrated(false),
                 Forms\Components\TextInput::make('gateway_transaction_id')
                     ->maxLength(255),
                 Forms\Components\TextInput::make('external_reference')
@@ -86,6 +96,7 @@ class PaymentTransactionResource extends Resource
                 Forms\Components\TextInput::make('device_id')->disabled()->dehydrated(false),
                 Forms\Components\TextInput::make('risk_level')->disabled()->dehydrated(false),
                 Forms\Components\TextInput::make('failure_reason')
+                    ->label('Definitive Failure Reason')
                     ->maxLength(255),
                 Forms\Components\Textarea::make('notes')
                     ->rows(3),
@@ -149,7 +160,9 @@ class PaymentTransactionResource extends Resource
                 Tables\Columns\TextColumn::make('payer_phone')->label('Payer')->searchable()->copyable(),
                 Tables\Columns\TextColumn::make('payment_ip')->label('Payment IP')->searchable()->copyable()->toggleable(),
                 Tables\Columns\TextColumn::make('device_id')->label('Device')->searchable()->limit(16)->toggleable(isToggledHiddenByDefault: true),
-                Tables\Columns\TextColumn::make('risk_level')->label('Risk')->badge()->color(fn (?string $state) => match ($state) { 'CRITICAL' => 'danger', 'HIGH' => 'warning', default => 'gray' }),
+                Tables\Columns\TextColumn::make('risk_level')->label('Risk')->badge()->color(fn (?string $state) => match ($state) {
+                    'CRITICAL' => 'danger', 'HIGH' => 'warning', default => 'gray'
+                }),
                 Tables\Columns\TextColumn::make('user.account_status')->label('Account')->badge()->toggleable(),
                 Tables\Columns\TextColumn::make('amount')
                     ->label('Amount')
@@ -162,6 +175,27 @@ class PaymentTransactionResource extends Resource
                         'danger' => 'FAILED',
                         'gray' => 'CANCELLED',
                     ]),
+                Tables\Columns\BadgeColumn::make('local_status')
+                    ->label('NaraBox State')
+                    ->colors([
+                        'gray' => 'initiating',
+                        'warning' => 'waiting',
+                        'info' => 'processing',
+                        'danger' => 'failed',
+                        'success' => 'successful',
+                        'secondary' => 'unknown',
+                        'primary' => 'stale',
+                        'dark' => 'superseded',
+                    ])
+                    ->sortable(),
+                Tables\Columns\TextColumn::make('provider_status')->label('Provider Status')->toggleable(),
+                Tables\Columns\TextColumn::make('provider_status_code')->label('Provider Code')->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('provider_status_message')->label('Provider Message')->limit(40)->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('last_reconciled_at')->label('Last Check')->dateTime()->sortable()->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('next_reconciliation_at')->label('Next Check')->dateTime()->sortable()->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('callback_received_at')->label('Callback')->dateTime()->sortable()->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('retry_of_transaction_id')->label('Retry Of')->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('duplicate_of_transaction_id')->label('Duplicate Of')->toggleable(isToggledHiddenByDefault: true),
                 Tables\Columns\TextColumn::make('created_at')
                     ->dateTime()
                     ->sortable()
@@ -213,7 +247,7 @@ class PaymentTransactionResource extends Resource
 
                         Notification::make()
                             ->title('PawaPay status rechecked')
-                            ->body('Current status: ' . $normalized)
+                            ->body('Current status: '.$normalized)
                             ->success()
                             ->send();
                     }),

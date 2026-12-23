@@ -449,11 +449,14 @@ class NbxVideoSourceService
             ])), 0, 12));
             $source->update([
                 'metadata' => array_merge($metadata, [
-                    'nbx_sync_status' => 'failed',
-                    'nbx_sync_error_code' => 'PORTAL_SYNC_FAILED',
+                    'nbx_sync_status' => ($response['status_code'] ?? null) === 404 ? 'remote_missing' : 'failed',
+                    'nbx_sync_http_status' => $response['status_code'] ?? null,
+                    'nbx_sync_error_code' => ($response['status_code'] ?? null) === 404 ? 'NBX_REMOTE_MISSING' : 'PORTAL_SYNC_FAILED',
                     'nbx_sync_support_reference' => $supportReference,
                     'nbx_sync_diagnostics' => (string) ($response['error'] ?? 'NBX discovery failed.'),
-                    'last_message' => 'The video is still in NBX, but Portal could not refresh its status. Retry synchronization or contact support with reference '.$supportReference.'.',
+                    'last_message' => ($response['status_code'] ?? null) === 404
+                        ? 'NBX has no matching processing record. Stored playback is preserved.'
+                        : 'Portal could not refresh NBX status. Support reference '.$supportReference.'.',
                     'last_synced_at' => now()->toDateTimeString(),
                 ]),
             ]);
@@ -559,6 +562,7 @@ class NbxVideoSourceService
             'cdn_asset_id' => $payload['asset_id'] ?? $formData['nbx_asset_id'] ?? $existingMetadata['cdn_asset_id'] ?? null,
             'cdn_source_id' => $payload['source_id'] ?? $existingMetadata['cdn_source_id'] ?? null,
             'nbx_sync_status' => 'synced',
+            'nbx_sync_http_status' => null,
             'nbx_sync_error_code' => null,
             'nbx_sync_support_reference' => null,
             'nbx_sync_diagnostics' => null,
@@ -678,6 +682,11 @@ class NbxVideoSourceService
             $record = $sourceable->videoSources()->create($data);
         }
 
+        if (! $mainIsHlsOnly && $record->is_active && $sourceable->publication_status === 'awaiting_source'
+            && ! app(MediaSourceHealthChecker::class)->isFresh($record)) {
+            app(MediaSourceHealthChecker::class)->check($record);
+        }
+
         $hlsSource = null;
         if ($hlsUrl && ! $mainIsHlsOnly) {
             $hlsSource = $this->upsertHlsSibling($sourceable, $record, $hlsUrl, $metadata);
@@ -726,6 +735,12 @@ class NbxVideoSourceService
             'storage.asset_deleted',
         ], true)) {
             return $this->handleStorageDeletionWebhook($record, $resolvedEvent, $payload);
+        }
+
+        $incoming = $this->parseWebhookTimestamp($payload['timestamps']['updated_at'] ?? null);
+        $applied = $this->parseWebhookTimestamp(data_get($record?->metadata, 'nbx_last_event_updated_at'));
+        if ($record && $incoming && $applied && $incoming->lt($applied)) {
+            return $record;
         }
 
         $source = $this->upsertFromDiscoveryPayload($sourceable, $sourcePayload, [
@@ -1120,7 +1135,8 @@ class NbxVideoSourceService
     {
         $configured = trim((string) config('services.nbx_engine.callback_url', ''));
         if ($configured !== '') {
-            return $configured;
+            return $configured === 'https://portal.naraboxtv.com/api/nbx/webhook'
+                ? 'https://portal.naraboxtv.com/api/v1/nbx/webhook' : $configured;
         }
 
         $baseUrl = rtrim((string) config('app.url', ''), '/');

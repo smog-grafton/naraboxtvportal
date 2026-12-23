@@ -1,0 +1,19 @@
+[Unit]
+Description=NaraBox TV Laravel scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smogcoders
+Group=smogcoders
+WorkingDirectory=/home/smogcoders/web/portal.naraboxtv.com/public_html
+Environment=HOME=/home/smogcoders
+ExecStart=/usr/bin/php8.4 artisan schedule:work
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

@@ -3,21 +3,38 @@
 namespace App\Services;
 
 use App\Mail\DynamicMail;
+use App\Models\CommunicationLog;
+use App\Models\EmailTemplate;
 use App\Models\SmtpSetting;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 
 class EmailService
 {
+    public static function queue(string $to, string $templateName, array $data = []): bool
+    {
+        try {
+            app(CommunicationService::class)->queueTemplatedEmail($to, $templateName, $data);
+
+            return true;
+        } catch (\Throwable $exception) {
+            Log::error('Transactional email could not be queued', ['template' => $templateName, 'error' => $exception->getMessage()]);
+
+            return false;
+        }
+    }
+
     /**
      * Send email using template
      */
     public static function send(string $to, string $templateName, array $data = []): bool
     {
+        $log = null;
+
         try {
             // Get active SMTP settings
             $smtpSettings = SmtpSetting::getActive();
-            
+
             if ($smtpSettings) {
                 // Apply SMTP settings to config
                 $smtpSettings->applyToConfig();
@@ -26,21 +43,55 @@ class EmailService
                 Log::warning('No active SMTP settings found, using .env configuration');
             }
 
-            // Send email using template
+            $log = CommunicationLog::create([
+                'channel' => 'email',
+                'recipient' => $to,
+                'template_name' => $templateName,
+                'status' => 'pending',
+            ]);
+
+            $template = EmailTemplate::getByName($templateName);
+            if (! $template) {
+                throw new \RuntimeException("Email template [{$templateName}] not found.");
+            }
+
+            $rendered = $template->render($data);
+            $log->update([
+                'subject' => $rendered['subject'],
+            ]);
+
+            // Security-sensitive messages (verification and password reset)
+            // deliberately send in the request, rather than waiting for a worker.
+            // They are still recorded in the same delivery ledger as queued mail.
             Mail::to($to)->send(new DynamicMail($templateName, $data));
-            
+
+            $log->update([
+                'status' => 'sent',
+                'sent_at' => now(),
+                'provider_response' => ['mailer' => config('mail.default'), 'delivery' => 'synchronous'],
+                'error_message' => null,
+            ]);
+
             Log::info('Email sent successfully', [
                 'to' => $to,
                 'template' => $templateName,
             ]);
-            
+
             return true;
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             $errorMessage = $e->getMessage();
-            
+
+            if ($log) {
+                $log->update([
+                    'status' => 'failed',
+                    'failed_at' => now(),
+                    'error_message' => mb_substr($errorMessage, 0, 65535),
+                ]);
+            }
+
             // Check for specific SMTP errors
             if (strpos($errorMessage, '554') !== false || strpos($errorMessage, 'Disabled by user') !== false) {
-                Log::error('SMTP Account Disabled: The email account has been disabled in hPanel. Please enable it in Hostinger hPanel.', [
+                Log::error('SMTP rejected the account. Check the active SMTP account in Hestia and the mail server logs.', [
                     'to' => $to,
                     'template' => $templateName,
                     'error' => $errorMessage,
@@ -52,7 +103,7 @@ class EmailService
                     'error' => $errorMessage,
                 ]);
             } else {
-                Log::error('Email sending failed: ' . $errorMessage, [
+                Log::error('Email sending failed: '.$errorMessage, [
                     'to' => $to,
                     'template' => $templateName,
                     'error' => $e->getTraceAsString(),
@@ -60,7 +111,7 @@ class EmailService
                     'line' => $e->getLine(),
                 ]);
             }
-            
+
             return false;
         }
     }

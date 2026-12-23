@@ -142,7 +142,7 @@ class CampaignService
             ],
         ]);
 
-        SendCampaignJob::dispatch($campaign->id)->onQueue('communications');
+        SendCampaignJob::dispatch($campaign->id);
 
         return $campaign;
     }

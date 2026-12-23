@@ -2,15 +2,16 @@
 
 namespace App\Http\Controllers\Api\Creator;
 
-use App\Jobs\FetchVideoFromUrlJob;
+use App\Models\CreatorContentSubmission;
+use App\Models\CreatorUploadSession;
 use App\Models\Episode;
 use App\Models\Movie;
 use App\Models\VideoSource;
-use App\Models\CreatorContentSubmission;
-use App\Models\CreatorUploadSession;
 use App\Services\CdnMediaClientService;
 use App\Services\CreatorContentWorkflowService;
+use App\Services\CreatorMediaProcessingPolicy;
 use App\Services\NbxVideoSourceService;
+use App\Services\TelescopeImportService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -20,9 +21,10 @@ class CreatorSourceController extends CreatorBaseController
     public function __construct(
         private readonly CdnMediaClientService $cdn,
         private readonly NbxVideoSourceService $nbx,
-        private readonly CreatorContentWorkflowService $workflow
-    ) {
-    }
+        private readonly CreatorContentWorkflowService $workflow,
+        private readonly TelescopeImportService $telescope,
+        private readonly CreatorMediaProcessingPolicy $mediaPolicy,
+    ) {}
 
     /**
      * List all sources for a movie (ownership-gated).
@@ -66,8 +68,8 @@ class CreatorSourceController extends CreatorBaseController
         }
 
         $validated = $request->validate([
-            'type' => ['required', 'in:local,url,youtube,vimeo,fetched,telegram,tele_ob,contabo_object_storage'],
-            'url' => ['required_if:type,url,youtube,vimeo,fetched,telegram,tele_ob,contabo_object_storage', 'nullable', 'string', 'max:2048'],
+            'type' => ['required', 'in:local,url,youtube,vimeo,fetched,telegram,telescope,tele_ob,contabo_object_storage'],
+            'url' => ['required_if:type,url,youtube,vimeo,fetched,telegram,telescope,tele_ob,contabo_object_storage', 'nullable', 'string', 'max:2048'],
             'quality' => ['nullable', 'string', 'max:20'],
             'filename' => ['required_if:type,local', 'nullable', 'string', 'max:255'],
             'mime' => ['nullable', 'string', 'max:100'],
@@ -79,7 +81,9 @@ class CreatorSourceController extends CreatorBaseController
             'hls_1080p' => ['nullable', 'boolean'],
             'retention_policy' => ['nullable', 'in:optimized_only,keep_original_only,retain_original'],
             'max_resolution' => ['nullable', 'integer', 'in:480,720,1080'],
-            'processing_profile' => ['nullable', Rule::in(array_keys((array) config('creator.processing_profiles', [])))],
+            // Kept for older clients. The Creator Program policy below always
+            // supplies the effective profile and ignores this browser value.
+            'processing_profile' => ['nullable', 'string', 'max:50'],
             'storage_target_key' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
             'nbx_storage_target' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
         ]);
@@ -104,6 +108,7 @@ class CreatorSourceController extends CreatorBaseController
                 return $this->handleExternalEmbed($movie, $validated, $quality, $type);
 
             case 'telegram':
+            case 'telescope':
             case 'tele_ob':
                 return $this->handleTelegramSource($movie, $validated, $quality, $creatorMeta);
         }
@@ -149,7 +154,7 @@ class CreatorSourceController extends CreatorBaseController
         }
 
         $validated = $request->validate([
-            'type' => ['required', 'in:local,url,youtube,vimeo,fetched,telegram,tele_ob,contabo_object_storage'],
+            'type' => ['required', 'in:local,url,youtube,vimeo,fetched,telegram,telescope,tele_ob,contabo_object_storage'],
             'url' => ['required_unless:type,local', 'nullable', 'string', 'max:2048'],
             'quality' => ['nullable', 'string', 'max:20'],
             'filename' => ['required_if:type,local', 'nullable', 'string', 'max:255'],
@@ -162,7 +167,7 @@ class CreatorSourceController extends CreatorBaseController
             'hls_1080p' => ['nullable', 'boolean'],
             'retention_policy' => ['nullable', 'in:optimized_only,keep_original_only,retain_original'],
             'max_resolution' => ['nullable', 'integer', 'in:480,720,1080'],
-            'processing_profile' => ['nullable', Rule::in(array_keys((array) config('creator.processing_profiles', [])))],
+            'processing_profile' => ['nullable', 'string', 'max:50'],
             'storage_target_key' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
             'nbx_storage_target' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
         ]);
@@ -185,6 +190,7 @@ class CreatorSourceController extends CreatorBaseController
                 return $this->handleEpisodeExternalEmbed($episode, $validated, $quality, $type);
 
             case 'telegram':
+            case 'telescope':
             case 'tele_ob':
                 return $this->handleEpisodeTelegramSource($episode, $validated, $quality, $creatorMeta);
         }
@@ -210,7 +216,7 @@ class CreatorSourceController extends CreatorBaseController
             'mime' => ['nullable', 'string', 'max:100'],
             'size' => ['nullable', 'integer'],
             'quality' => ['nullable', 'string', 'max:20'],
-            'processing_profile' => ['nullable', Rule::in(array_keys((array) config('creator.processing_profiles', [])))],
+            'processing_profile' => ['nullable', 'string', 'max:50'],
             'storage_target_key' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
             'nbx_storage_target' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
         ]);
@@ -235,7 +241,7 @@ class CreatorSourceController extends CreatorBaseController
             'mime' => ['nullable', 'string', 'max:150'],
             'size' => ['required', 'integer', 'min:1'],
             'quality' => ['nullable', 'string', 'max:20'],
-            'processing_profile' => ['nullable', Rule::in(array_keys((array) config('creator.processing_profiles', [])))],
+            'processing_profile' => ['nullable', 'string', 'max:50'],
             'storage_target_key' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
             'nbx_storage_target' => ['nullable', Rule::in($this->creatorStorageTargetKeys())],
         ]);
@@ -263,9 +269,13 @@ class CreatorSourceController extends CreatorBaseController
             $source = VideoSource::find($submission->video_source_id);
             if ($source && $submission->processing_status !== 'ready') {
                 try {
-                    $this->nbx->sync($source);
+                    if ($source->type === 'telescope') {
+                        $this->telescope->sync($source);
+                    } else {
+                        $this->nbx->sync($source);
+                    }
                 } catch (\Throwable) {
-                    // The persisted status remains the reliable response when NBX is transiently unavailable.
+                    // The persisted state remains reliable when a remote worker is transiently unavailable.
                 }
                 $submission->refresh();
             }
@@ -282,7 +292,14 @@ class CreatorSourceController extends CreatorBaseController
         if ($submission->processing_status !== 'processing_failed' || ! $submission->video_source_id) {
             return response()->json([
                 'success' => false,
-                'message' => 'Only failed NBX jobs with a stored source can be retried.',
+                'message' => 'Only failed creator processing jobs with a stored source can be retried.',
+            ], 422);
+        }
+        $retryLimit = (int) ($this->mediaPolicy->creatorConfiguration($request->user())['retry_limit'] ?? 3);
+        if ((int) $submission->retry_count >= $retryLimit) {
+            return response()->json([
+                'success' => false,
+                'message' => "This job has reached the configured retry limit of {$retryLimit}. Request assistance or replace the source.",
             ], 422);
         }
         $source = VideoSource::findOrFail($submission->video_source_id);
@@ -302,20 +319,37 @@ class CreatorSourceController extends CreatorBaseController
             default => 'retry',
         };
         try {
-            $source = $this->nbx->runExplicitAction($source, $operation);
+            if ($source->type === 'telescope') {
+                $source = $this->telescope->retry($source);
+                $this->workflow->markProcessing($source->sourceable, $submission, 'queued', [
+                    'video_source_id' => $source->id,
+                    'processing_job_id' => $source->processing_job_id,
+                    'progress_percent' => 0,
+                    'processing_stage' => 'Waiting to process',
+                    'status_message' => 'Telescope retry accepted. Teletyde will fetch the Telegram source again.',
+                    'failure_reason' => null,
+                    'result_metadata' => [],
+                ]);
+            } else {
+                $source = $this->nbx->runExplicitAction($source, $operation);
+                $this->workflow->markProcessing($source->sourceable, $submission, 'processing', [
+                    'video_source_id' => $source->id,
+                    'processing_job_id' => $source->processing_job_id,
+                    'failure_reason' => null,
+                    'status_message' => 'NBX retry accepted. Processing is restarting.',
+                ]);
+            }
             $submission->increment('retry_count');
-            $submission->update([
-                'processing_status' => 'processing',
-                'failure_reason' => null,
-                'last_retried_at' => now(),
-            ]);
+            $submission->update(['last_retried_at' => now()]);
         } catch (\Throwable $exception) {
             return response()->json(['success' => false, 'message' => $exception->getMessage()], 422);
         }
 
         return response()->json([
             'success' => true,
-            'message' => 'NBX retry accepted.',
+            'message' => $source->type === 'telescope'
+                ? 'Telescope retry accepted.'
+                : 'NBX retry accepted.',
             'data' => $this->formatSubmission($submission->fresh()),
         ], 202);
     }
@@ -338,6 +372,14 @@ class CreatorSourceController extends CreatorBaseController
 
         $metadata = $source->metadata ?? [];
         $cdnSourceId = $metadata['cdn_source_id'] ?? null;
+
+        if ($source->type === 'telescope') {
+            try {
+                $source = $this->telescope->sync($source);
+            } catch (\Throwable) {
+                // Scheduled reconciliation is the fallback when Teletyde is unavailable.
+            }
+        }
 
         // Poll CDN if we have a CDN source ID
         if ($cdnSourceId) {
@@ -405,6 +447,7 @@ class CreatorSourceController extends CreatorBaseController
         }
 
         try {
+            $this->mediaPolicy->assertCanSubmit(request()->user(), $movie);
             $source = $this->nbx->submitRemote($movie, $this->creatorNbxPayload(
                 $validated,
                 $url,
@@ -497,26 +540,21 @@ class CreatorSourceController extends CreatorBaseController
         }
 
         try {
-            $source = $this->nbx->submitTelegram($movie, $this->creatorNbxPayload(
-                $validated,
+            $source = $this->submitCreatorTelescopeSource(
+                $movie,
                 $telegramUrl,
                 $quality,
                 $creatorMeta,
                 ! VideoSource::where('sourceable_type', Movie::class)->where('sourceable_id', $movie->id)->exists(),
-            ), 'movie');
-            $submission = $this->workflow->submission($movie, request()->user(), 'telegram');
-            $this->workflow->markProcessing($movie, $submission, 'queued', [
-                'video_source_id' => $source->id,
-                'processing_job_id' => $source->processing_job_id,
-                'status_message' => 'NBX accepted the Telegram post and handed it to Teletyde.',
-            ]);
+                'movie',
+            );
         } catch (\Throwable $exception) {
             return response()->json(['success' => false, 'message' => $exception->getMessage()], 422);
         }
 
         return response()->json([
             'success' => true,
-            'message' => 'Telegram import queued through NBX. Teletyde will provide a signed source URL for processing.',
+            'message' => 'Telescope queued the Telegram source. Teletyde will fetch, optimize and verify the 720p Compact output before it becomes playable.',
             'data' => $this->formatVideoSource($source),
         ], 201);
     }
@@ -529,6 +567,7 @@ class CreatorSourceController extends CreatorBaseController
         }
 
         try {
+            $this->mediaPolicy->assertCanSubmit(request()->user(), $episode);
             $source = $this->nbx->submitRemote($episode, $this->creatorNbxPayload(
                 $validated,
                 $url,
@@ -580,28 +619,89 @@ class CreatorSourceController extends CreatorBaseController
         }
 
         try {
-            $source = $this->nbx->submitTelegram($episode, $this->creatorNbxPayload(
-                $validated,
+            $source = $this->submitCreatorTelescopeSource(
+                $episode,
                 $telegramUrl,
                 $quality,
                 $creatorMeta,
                 ! VideoSource::where('sourceable_type', Episode::class)->where('sourceable_id', $episode->id)->exists(),
-            ), 'episode');
-            $submission = $this->workflow->submission($episode, request()->user(), 'telegram');
-            $this->workflow->markProcessing($episode, $submission, 'queued', [
-                'video_source_id' => $source->id,
-                'processing_job_id' => $source->processing_job_id,
-                'status_message' => 'NBX accepted the Telegram post and handed it to Teletyde.',
-            ]);
+                'episode',
+            );
         } catch (\Throwable $exception) {
             return response()->json(['success' => false, 'message' => $exception->getMessage()], 422);
         }
 
         return response()->json([
             'success' => true,
-            'message' => 'Episode Telegram import queued through NBX.',
+            'message' => 'Episode Telescope import queued with the Creator Program compact profile.',
             'data' => $this->formatVideoSource($source),
         ], 201);
+    }
+
+    /**
+     * Send creator Telegram sources through Telescope/Teletyde. The browser
+     * may suggest labels, but the processing contract and capacity limits are
+     * always resolved from the administrator-owned Creator Program policy.
+     */
+    private function submitCreatorTelescopeSource(
+        Movie|Episode $content,
+        string $telegramUrl,
+        string $quality,
+        array $creatorMeta,
+        bool $defaultPrimary,
+        string $assetType,
+    ): VideoSource {
+        $user = request()->user();
+        $this->mediaPolicy->assertCanSubmit($user, $content);
+        $submission = $this->workflow->submission($content, $user, 'telescope');
+        $configuration = $this->mediaPolicy->creatorConfiguration($user);
+        $processing = $this->mediaPolicy->effectiveProcessing($user);
+
+        try {
+            $source = $this->telescope->submit($content, [
+                'url' => $telegramUrl,
+                'quality' => $quality,
+                'format' => 'mp4',
+                'is_primary' => $defaultPrimary,
+                'is_active' => true,
+                'nbx_storage_target' => $this->mediaPolicy->storageTarget(),
+                'processing' => $processing,
+                'metadata' => array_merge($creatorMeta, [
+                    'creator_user_id' => $user->id,
+                    'creator_submission_id' => $submission->id,
+                    'creator_processing_policy' => $this->mediaPolicy->snapshot($user),
+                    'creator_processing_profile_id' => $configuration['profile']->id,
+                    'creator_processing_priority' => $configuration['priority'],
+                    'creator_max_source_bytes' => $this->mediaPolicy->maximumSourceBytes($user),
+                ]),
+            ], $assetType);
+        } catch (\Throwable $exception) {
+            $this->workflow->markProcessing($content, $submission, 'processing_failed', [
+                'processing_profile' => $processing,
+                'failure_reason' => $exception->getMessage(),
+                'status_message' => 'Telescope could not accept this source.',
+                'result_metadata' => [
+                    'error_code' => 'TELESCOPE_SUBMISSION_FAILED',
+                    'retryable' => true,
+                    'action_required' => false,
+                ],
+            ]);
+
+            throw $exception;
+        }
+
+        $this->workflow->markProcessing($content, $submission, 'queued', [
+            'video_source_id' => $source->id,
+            'processing_job_id' => $source->processing_job_id,
+            'creator_processing_profile_id' => $configuration['profile']->id,
+            'progress_percent' => 0,
+            'processing_stage' => 'Waiting to process',
+            'processing_profile' => $processing,
+            'status_message' => 'Telescope accepted the Telegram source and is waiting for a Teletyde processing slot.',
+            'failure_reason' => null,
+        ]);
+
+        return $source;
     }
 
     private function creatorNbxPayload(
@@ -611,33 +711,23 @@ class CreatorSourceController extends CreatorBaseController
         array $creatorMeta,
         bool $defaultPrimary,
     ): array {
-        return [
+        $user = request()->user();
+
+        return array_merge([
             'url' => $telegramUrl,
             'quality' => $quality,
             'format' => 'mp4',
             'is_primary' => (bool) ($validated['is_primary'] ?? $defaultPrimary),
             'is_active' => true,
-            'metadata' => $creatorMeta,
-            'nbx_storage_target' => $this->creatorStorageTarget($validated),
-            'nbx_faststart' => true,
-            'nbx_compress_enabled' => (bool) ($validated['compress_enabled'] ?? false),
-            'nbx_hls_480p' => (bool) ($validated['hls_480p'] ?? false),
-            'nbx_hls_720p' => (bool) ($validated['hls_720p'] ?? false),
-            'nbx_hls_1080p' => (bool) ($validated['hls_1080p'] ?? false),
-            'nbx_allow_downloads' => true,
-            'nbx_allow_hls_streaming' => true,
-            'nbx_retention_policy' => (string) ($validated['retention_policy'] ?? 'optimized_only'),
-            'nbx_processing_preset' => 'automatic',
-            'nbx_max_resolution' => (string) ($validated['max_resolution'] ?? 720),
-            'nbx_crf' => 23,
-            'nbx_encoder_preset' => 'medium',
-            'nbx_audio_bitrate' => '128k',
-        ];
+            'metadata' => array_merge($creatorMeta, [
+                'creator_processing_policy' => $this->mediaPolicy->snapshot($user),
+            ]),
+        ], $this->mediaPolicy->nbxPayload($user));
     }
 
     private function rejectOversizedCreatorUpload(?int $size): ?JsonResponse
     {
-        $maxBytes = $this->creatorDirectUploadMaxBytes();
+        $maxBytes = $this->creatorDirectUploadMaxBytes(request()->user());
 
         if ($size === null || $size <= 0) {
             return response()->json([
@@ -669,13 +759,6 @@ class CreatorSourceController extends CreatorBaseController
         )));
     }
 
-    private function creatorStorageTarget(array $validated): string
-    {
-        $requested = (string) ($validated['storage_target_key'] ?? $validated['nbx_storage_target'] ?? 'auto');
-
-        return $requested === '' ? 'auto' : $requested;
-    }
-
     private function handleDirectUpload(
         Movie|Episode $content,
         array $validated,
@@ -704,10 +787,12 @@ class CreatorSourceController extends CreatorBaseController
             ], 422);
         }
 
-        $profileKey = (string) ($validated['processing_profile'] ?? 'balanced');
-        $profiles = (array) config('creator.processing_profiles', []);
-        $profile = (array) ($profiles[$profileKey] ?? $profiles['balanced'] ?? []);
-        $payload = [
+        $this->mediaPolicy->assertCanSubmit(request()->user(), $content);
+        $user = request()->user();
+        $configuration = $this->mediaPolicy->creatorConfiguration($user);
+        $profile = $this->mediaPolicy->effectiveProcessing($user);
+        $profileKey = (string) $profile['mode'];
+        $payload = array_merge([
             'filename' => $filename,
             'size_bytes' => $size,
             'mime_type' => $mime,
@@ -715,22 +800,13 @@ class CreatorSourceController extends CreatorBaseController
             'quality' => $quality,
             'is_primary' => (bool) ($validated['is_primary'] ?? ! $content->videoSources()->exists()),
             'is_active' => true,
-            'metadata' => array_merge($creatorMeta, ['processing_profile' => $profileKey]),
-            'nbx_storage_target' => $this->creatorStorageTarget($validated),
-            'nbx_faststart' => (bool) ($profile['faststart_enabled'] ?? true),
-            'nbx_compress_enabled' => (bool) ($profile['compress_enabled'] ?? true),
-            'nbx_hls_480p' => (bool) ($profile['hls_480p'] ?? true),
-            'nbx_hls_720p' => (bool) ($profile['hls_720p'] ?? true),
-            'nbx_hls_1080p' => (bool) ($profile['hls_1080p'] ?? false),
-            'nbx_allow_downloads' => true,
-            'nbx_allow_hls_streaming' => true,
-            'nbx_retention_policy' => (string) ($profile['retention_policy'] ?? 'optimized_only'),
-            'nbx_processing_preset' => 'automatic',
-            'nbx_max_resolution' => (int) ($profile['max_resolution'] ?? 1080),
-            'nbx_crf' => 23,
-            'nbx_encoder_preset' => 'medium',
-            'nbx_audio_bitrate' => '128k',
-        ];
+            'metadata' => array_merge($creatorMeta, [
+                'processing_profile' => $profileKey,
+                'creator_processing_policy' => $this->mediaPolicy->snapshot($user),
+                'creator_processing_profile_id' => $configuration['profile']->id,
+                'creator_processing_priority' => $configuration['priority'],
+            ]),
+        ], $this->mediaPolicy->nbxPayload($user));
 
         try {
             $nbxSession = $this->nbx->initDirectUploadSession($content, $payload, $assetType);
@@ -740,6 +816,7 @@ class CreatorSourceController extends CreatorBaseController
 
         $submission = $this->workflow->submission($content, request()->user(), 'direct_upload');
         $this->workflow->markProcessing($content, $submission, 'uploading', [
+            'creator_processing_profile_id' => $configuration['profile']->id,
             'processing_profile' => array_merge(['key' => $profileKey], $profile),
             'status_message' => 'Waiting for the browser to upload directly to NBX.',
         ]);
@@ -795,9 +872,9 @@ class CreatorSourceController extends CreatorBaseController
         ];
     }
 
-    private function creatorDirectUploadMaxBytes(): int
+    private function creatorDirectUploadMaxBytes(?\App\Models\User $user = null): int
     {
-        return max(1, (int) config('services.creator.direct_upload_max_mb', 600)) * 1024 * 1024;
+        return $this->mediaPolicy->maximumSourceBytes($user);
     }
 
     private function formatBytes(int $bytes): string
@@ -816,7 +893,10 @@ class CreatorSourceController extends CreatorBaseController
 
     private function buildCreatorMeta(\App\Models\User $user, Movie $movie): array
     {
-        $meta = ['portal_movie_id' => $movie->id];
+        $meta = [
+            'portal_movie_id' => $movie->id,
+            'creator_user_id' => $user->id,
+        ];
 
         if ($this->resolveVjProfile($user)) {
             $vj = $this->resolveVjProfile($user);
@@ -841,6 +921,7 @@ class CreatorSourceController extends CreatorBaseController
             'portal_episode_id' => $episode->id,
             'portal_tv_show_id' => $episode->season?->tv_show_id,
             'portal_season_id' => $episode->season_id,
+            'creator_user_id' => $user->id,
         ];
 
         if ($this->resolveVjProfile($user)) {

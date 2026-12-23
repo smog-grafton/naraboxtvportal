@@ -1,0 +1,19 @@
+[Unit]
+Description=NaraBox TV long media imports worker
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smogcoders
+Group=smogcoders
+WorkingDirectory=/home/smogcoders/web/portal.naraboxtv.com/public_html
+ExecStart=/usr/bin/php8.4 artisan queue:work redis --queue=contabo-imports --sleep=1 --tries=1 --backoff=15 --memory=512 --timeout=21600 --max-time=21600
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=21630
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

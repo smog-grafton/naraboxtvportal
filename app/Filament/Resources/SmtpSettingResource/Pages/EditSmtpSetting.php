@@ -31,13 +31,8 @@ class EditSmtpSetting extends EditRecord
                     try {
                         $this->record->applyToConfig();
 
-                        $mailManager = app('mail.manager');
-                        if (method_exists($mailManager, 'purge')) {
-                            $mailManager->purge('smtp');
-                        }
-
                         Mail::mailer('smtp')->raw(
-                            "This is a direct SMTP test from Narabox TV.\n\nHost: {$this->record->host}\nPort: {$this->record->port}\nEncryption: {$this->record->encryption}\nTime: " . now()->toDateTimeString(),
+                            "This is a direct SMTP test from Narabox TV.\n\nHost: {$this->record->host}\nPort: {$this->record->port}\nEncryption: {$this->record->encryption}\nVerify TLS certificate: ".($this->record->smtp_verify_peer ? 'yes' : 'no')."\nTime: ".now()->toDateTimeString(),
                             function ($message) use ($data): void {
                                 $message
                                     ->to($data['email'])
@@ -50,9 +45,15 @@ class EditSmtpSetting extends EditRecord
                             ->success()
                             ->send();
                     } catch (Throwable $exception) {
+                        $error = $exception->getMessage();
+
+                        if (str_contains(strtolower($error), 'certificate verify failed')) {
+                            $error = 'SMTP TLS certificate verification failed. If this is a trusted self-hosted server using a self-signed certificate, disable “Verify SMTP TLS Certificate” and try again.'."\n\nDetails: ".$error;
+                        }
+
                         Notification::make()
                             ->title('SMTP test failed')
-                            ->body($exception->getMessage())
+                            ->body($error)
                             ->danger()
                             ->persistent()
                             ->send();

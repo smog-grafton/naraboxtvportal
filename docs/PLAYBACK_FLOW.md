@@ -70,7 +70,9 @@ Response shape (simplified):
 - For HLS, use **playback.type === "hls"** and **playback.url** (or **hls_master_url**) with an HLS-capable player.
 - For quality switching, use **playback.sources** or **videoSources**.
 - Attach **subtitles** to the player.
-- Use **downloadSources[].url** (or **download_url**) for download buttons; the URL is the API download endpoint that enforces access.
+- Use a source `id` to call **POST /downloads/{id}/authorize** before starting
+  a download. The returned `download_url` is a temporary provider-delivery URL;
+  do not use `source_url` or `file_path` as a customer download link.
 
 ## 5. Track progress (authenticated)
 
@@ -96,9 +98,12 @@ Use **GET /api/v1/watch-history** to get the user’s list for “continue watch
 
 ## 6. Downloads
 
-- **GET /api/v1/downloads/{id}** — Returns the file (or redirect). `id` is the download source id from **downloadSources[].id** in the player response.
-- Access is enforced by the server (free content or user has purchase/rental/subscription as applicable).
-- Use the same Bearer token when the user is logged in.
+- **POST /api/v1/downloads/{id}/authorize** — Enforces access and returns a
+  short-lived `download_url`. `id` is the source id from **downloadSources[].id**.
+- The object provider handles the file body and HTTP Range/resume support. Get a
+  fresh authorization when a temporary link expires.
+- **GET /api/v1/downloads/{id}** is compatibility-only: it redirects an
+  authenticated or Laravel-signed request and does not proxy remote media.
 
 ## Summary
 
@@ -106,4 +111,4 @@ Use **GET /api/v1/watch-history** to get the user’s list for “continue watch
 2. **POST /access/check** to decide play vs paywall.
 3. **GET /player/{id}** with `media_type` and optional `episode` to get URLs and subtitles.
 4. Play using **playback** / **videoSources** / **subtitles**; optionally **POST /watch-history** and **GET /watch-history** for resume.
-5. Use **downloadSources** and **GET /downloads/{id}** for downloads when allowed.
+5. Use **downloadSources** and **POST /downloads/{id}/authorize** for downloads when allowed.

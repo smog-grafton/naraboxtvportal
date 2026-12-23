@@ -8,12 +8,19 @@
 // touching controller/model code.
 
 return [
+    'uganda' => [
+        'label' => 'Uganda',
+        'match' => ['uganda', 'ugandan', 'ug'],
+        'codes' => ['UG'],
+    ],
     'india' => [
         'label' => 'India',
         'match' => ['india', 'indian', 'in'],
+        'codes' => ['IN'],
     ],
     'south-korea' => [
         'label' => 'South Korea',
         'match' => ['south korea', 'korea', 'korean', 'kr', 'rok', 'republic of korea'],
+        'codes' => ['KR'],
     ],
 ];

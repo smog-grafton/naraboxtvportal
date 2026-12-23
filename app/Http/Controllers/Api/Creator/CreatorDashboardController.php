@@ -10,14 +10,16 @@ use App\Models\PlaybackSession;
 use App\Models\TVShow;
 use App\Models\VideoSource;
 use App\Services\CreatorEarningsService;
+use App\Services\CreatorProgramService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class CreatorDashboardController extends CreatorBaseController
 {
-    public function __construct(private readonly CreatorEarningsService $earnings)
-    {
-    }
+    public function __construct(
+        private readonly CreatorEarningsService $earnings,
+        private readonly CreatorProgramService $program,
+    ) {}
 
     public function overview(Request $request): JsonResponse
     {
@@ -73,6 +75,14 @@ class CreatorDashboardController extends CreatorBaseController
         $application = $user->creatorApplication;
         $permission = $user->creatorPermission;
         $balance = $this->earnings->getBalance($user);
+        $earningQuery = CreatorEarning::forUser($user->id);
+        $monthStart = now()->startOfMonth();
+        $todayStart = now()->startOfDay();
+        $plan = $this->program->currentPlanPayload($user);
+        $activeViolations = \App\Models\CreatorPolicyViolation::query()
+            ->where('user_id', $user->id)
+            ->where('status', 'active')
+            ->get();
 
         $playback = PlaybackSession::where(function ($query) use ($movieIds, $tvIds) {
             $query->where(function ($movies) use ($movieIds) {
@@ -123,13 +133,49 @@ class CreatorDashboardController extends CreatorBaseController
                         'processing' => (clone $submissions)->whereIn('processing_status', ['uploading', 'queued', 'processing'])->count(),
                         'failed' => (clone $submissions)->where('processing_status', 'processing_failed')->count(),
                     ],
+                    'active_movies' => (clone $movieQuery)->where('is_active', true)->count(),
+                    'active_shows' => (clone $tvQuery)->where('is_active', true)->count(),
+                    'storage_usage_bytes' => (int) (clone $sources)->sum('file_size'),
                 ],
                 'finance' => [
                     'wallet' => $balance,
+                    'available_earnings_minor' => (int) $balance['available_minor'],
+                    'pending_earnings_minor' => (int) $balance['pending_minor'],
+                    'lifetime_earnings_minor' => (int) $balance['total_earned'],
+                    'this_month_earnings_minor' => (int) (clone $earningQuery)
+                        ->where('created_at', '>=', $monthStart)
+                        ->sum('creator_amount_minor'),
+                    'today_earnings_minor' => (int) (clone $earningQuery)
+                        ->where('created_at', '>=', $todayStart)
+                        ->sum('creator_amount_minor'),
+                    'sales_earnings_minor' => (int) (clone $earningQuery)
+                        ->where('earning_type', 'movie_sale')
+                        ->sum('creator_amount_minor'),
+                    'rentals_earnings_minor' => (int) (clone $earningQuery)
+                        ->where('earning_type', 'movie_rental')
+                        ->sum('creator_amount_minor'),
+                    'subscription_earnings_minor' => (int) (clone $earningQuery)
+                        ->where('earning_type', 'subscription_pool')
+                        ->sum('creator_amount_minor'),
+                    'revenue_generated_minor' => (int) (clone $earningQuery)
+                        ->sum('gross_amount_minor'),
                     'rent_transactions' => CreatorEarning::forUser($user->id)
                         ->whereHas('transaction', fn ($query) => $query->where('type', 'RENT'))->count(),
                     'purchase_transactions' => CreatorEarning::forUser($user->id)
                         ->whereHas('transaction', fn ($query) => $query->where('type', 'BUY'))->count(),
+                ],
+                'program' => [
+                    'current_plan' => $plan,
+                    'subscription_pool_bps' => $this->program->subscriptionPoolBps(),
+                    'subscription_pool_metric' => 'qualified_watch_time',
+                ],
+                'account_standing' => [
+                    'status' => $activeViolations->isEmpty() ? 'good_standing' : 'attention_required',
+                    'policy_strikes' => (int) $activeViolations->sum('strikes'),
+                    'publishing_status' => $permission?->is_suspended ? 'suspended' : 'enabled',
+                    'withdrawals_status' => $permission?->withdrawals_enabled ? 'enabled' : 'disabled',
+                    'suspension_ends_at' => $activeViolations->pluck('suspension_ends_at')->filter()->max()?->toIso8601String(),
+                    'reason' => $activeViolations->first()?->reason ?? $permission?->restriction_reason,
                 ],
                 'analytics' => [
                     'plays' => (clone $playback)->count(),

@@ -7,6 +7,7 @@ use App\Models\Episode;
 use App\Models\Movie;
 use App\Models\TVShow;
 use App\Models\VideoSource;
+use App\Services\Media\PlaybackUrlResolver;
 use App\Services\MediaSourceSelectionService;
 use App\Services\SimilarTitlesService;
 use Illuminate\Http\Request;
@@ -42,9 +43,14 @@ class MovieController extends Controller
         $query = Movie::where('is_active', true)
             ->where('media_type', 'MOVIE')
             ->publiclyVisible()
-            ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources']);
+            ->visibleOnCurrentPlatform()
+            ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources', 'originCountry', 'productionCompanies', 'catalogCollections']);
 
         // Filters
+        $year = $request->query('year');
+        if (is_string($year) && preg_match('/^(19|20)\d{2}$/', $year)) {
+            $query->where('release_date', '>=', $year.'-01-01')->where('release_date', '<', ((int) $year + 1).'-01-01');
+        }
         if ($request->has('category')) {
             $categoryParam = $request->get('category');
             $query->whereHas('category', function ($q) use ($categoryParam) {
@@ -80,11 +86,11 @@ class MovieController extends Controller
             });
         }
 
-        // Filter by VJ presence (English = no VJ, Translated = has VJ)
+        // VJ presence is a translation filter only. It does not imply a language.
         if ($request->has('has_vj')) {
             $hasVj = $request->get('has_vj');
             if ($hasVj === 'false' || $hasVj === '0') {
-                // English movies (no VJ)
+                // Originals or titles without a VJ attribution.
                 $query->whereNull('vj_id');
             } else {
                 // Translated movies (has VJ)
@@ -125,6 +131,15 @@ class MovieController extends Controller
         // Country discovery (?country=india, ?country=south-korea, ...)
         if ($request->filled('country')) {
             $query->country($request->get('country'));
+        }
+
+        if ($request->filled('collection')) {
+            $collection = $request->get('collection');
+            $query->whereHas('catalogCollections', function ($query) use ($collection) {
+                $query->where('catalog_collections.slug', $collection)
+                    ->orWhere('catalog_collections.id', $collection)
+                    ->orWhere('catalog_collections.name', $collection);
+            });
         }
 
         // Title search (?q=...)
@@ -173,7 +188,8 @@ class MovieController extends Controller
     {
         // Support both slug and ID (backward compatibility)
         $movie = Movie::where('is_active', true)
-            ->with(['genres', 'vj.genres', 'mediaLibrary', 'category', 'actors', 'videoSources', 'seasons.episodes.videoSources'])
+            ->visibleOnCurrentPlatform()
+            ->with(['genres', 'vj.genres', 'mediaLibrary', 'category', 'actors', 'videoSources', 'seasons.episodes.videoSources', 'originCountry', 'productionCompanies', 'catalogCollections'])
             ->where(function ($query) use ($id) {
                 $query->where('id', $id)
                     ->orWhere('slug', $id);
@@ -202,6 +218,7 @@ class MovieController extends Controller
     public function similar(Request $request, $id, SimilarTitlesService $similarTitlesService)
     {
         $movie = Movie::where('is_active', true)
+            ->visibleOnCurrentPlatform()
             ->where(function ($query) use ($id) {
                 $query->where('id', $id)
                     ->orWhere('slug', $id);
@@ -232,7 +249,8 @@ class MovieController extends Controller
         $query = Movie::where('is_active', true)
             ->where('media_type', 'SERIES')
             ->publiclyVisible()
-            ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources']);
+            ->visibleOnCurrentPlatform()
+            ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources', 'originCountry', 'productionCompanies', 'catalogCollections']);
 
         // Handle sorting (same as index method)
         $sort = $request->get('sort', 'trending');
@@ -279,11 +297,12 @@ class MovieController extends Controller
         /** @var \Illuminate\Support\Collection<int, \App\Models\Movie> $movies */
         $movies = Movie::where('is_active', true)
             ->publiclyVisible()
+            ->visibleOnCurrentPlatform()
             ->where(function ($q) use ($query) {
                 $q->where('title', 'like', "%{$query}%")
                     ->orWhere('description', 'like', "%{$query}%");
             })
-            ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources'])
+            ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources', 'originCountry', 'productionCompanies', 'catalogCollections'])
             ->limit(20)
             ->get()
             ->map(fn (Movie $m) => $this->formatMovieSummary($m));
@@ -302,7 +321,7 @@ class MovieController extends Controller
         }
 
         // Cache key per day
-        $cacheKey = 'movies_selected_today_'.now()->toDateString();
+        $cacheKey = 'movies_selected_today_'.app(\App\Services\CatalogVisibilityService::class)->cacheDimension().'_'.now()->toDateString();
 
         $secondsUntilMidnight = now()->endOfDay()->diffInSeconds(now());
 
@@ -311,7 +330,8 @@ class MovieController extends Controller
             $baseQuery = Movie::where('is_active', true)
                 ->where('media_type', 'MOVIE')
                 ->publiclyVisible()
-                ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources']);
+                ->visibleOnCurrentPlatform()
+                ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources', 'originCountry', 'productionCompanies', 'catalogCollections']);
 
             // Prefer non-premium if possible
             $pool = $baseQuery->inRandomOrder()->limit(200)->get();
@@ -337,11 +357,8 @@ class MovieController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
 
         $status = $movie->content_status ?? 'published';
@@ -377,7 +394,7 @@ class MovieController extends Controller
             'is_free' => (bool) $movie->is_free,
             'is_premium' => (bool) $movie->is_premium,
             'createdAt' => $movie->created_at?->toIso8601String(),
-            'videoUrl' => $videoUrl,
+            'videoUrl' => app(PlaybackUrlResolver::class)->resolve($videoUrl),
             'duration' => $movie->duration,
             'priceRent' => $movie->price_rent ? (int) $movie->price_rent : null,
             'priceBuy' => $movie->price_buy ? (int) $movie->price_buy : null,
@@ -386,6 +403,8 @@ class MovieController extends Controller
             'is_playable' => ! $isRestricted && $videoUrl !== null,
             'is_downloadable' => ! $isRestricted && (bool) ($movie->download_enabled ?? false),
         ];
+
+        $payload = array_merge($payload, $this->catalogMetadata($movie));
 
         if ($isRestricted) {
             $payload['compliance_notice'] = $this->complianceNoticePayload();
@@ -401,11 +420,8 @@ class MovieController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
 
         $status = $movie->content_status ?? 'published';
@@ -429,7 +445,7 @@ class MovieController extends Controller
             'backdrop' => $getImageUrl($movie->backdrop),
             'rating' => (float) $movie->rating,
             'releaseDate' => $releaseDate,
-            'category' => $movie->category->name,
+            'category' => $movie->category?->name,
             'mediaType' => $movie->media_type,
             'vj' => $movie->vj ? $movie->vj->name : null,
             'creator' => $this->formatCreator($movie),
@@ -440,7 +456,7 @@ class MovieController extends Controller
             'is_premium' => (bool) $movie->is_premium,
             'createdAt' => $movie->created_at->toIso8601String(),
             // Do not expose direct URLs for restricted content (player endpoint is also blocked).
-            'videoUrl' => $videoUrl,
+            'videoUrl' => app(PlaybackUrlResolver::class)->resolve($videoUrl),
             'duration' => $movie->duration,
             'priceRent' => $movie->price_rent ? (int) $movie->price_rent : null,
             'priceBuy' => $movie->price_buy ? (int) $movie->price_buy : null,
@@ -464,13 +480,13 @@ class MovieController extends Controller
                     ];
                 }),
             'crew' => [
-                    'directors' => $movie->crew()->where('job', 'Director')->get()->map(function ($crew) {
-                        return [
-                            'name' => $crew->name,
-                            'profileImage' => $crew->profile_image,
-                        ];
-                    }),
-                ],
+                'directors' => $movie->crew()->where('job', 'Director')->get()->map(function ($crew) {
+                    return [
+                        'name' => $crew->name,
+                        'profileImage' => $crew->profile_image,
+                    ];
+                }),
+            ],
             'keywords' => $movie->keywords->pluck('name')->toArray(),
             'cast' => $movie->actors->map(function ($actor) use ($getImageUrl) {
                 return [
@@ -480,24 +496,26 @@ class MovieController extends Controller
                     'role' => $actor->pivot->role ?? null,
                 ];
             })->toArray(),
-            'seasons' => $movie->seasons->map(function ($season) {
+            'seasons' => $movie->seasons->map(function ($season) use ($getImageUrl) {
                 return [
                     'id' => $season->id,
                     'number' => $season->number,
-                    'episodes' => $season->episodes->map(function ($episode) {
+                    'episodes' => $season->episodes->map(function ($episode) use ($getImageUrl) {
                         return [
                             'id' => $episode->id,
                             'number' => $episode->number,
                             'title' => $episode->title,
-                            'thumbnail' => $episode->thumbnail,
+                            'thumbnail' => $getImageUrl($episode->thumbnail),
                             'duration' => $episode->duration,
                             'description' => $episode->description,
-                            'videoUrl' => $this->resolvePlayableVideoUrl($episode),
+                            'videoUrl' => app(PlaybackUrlResolver::class)->resolve($this->resolvePlayableVideoUrl($episode)),
                         ];
                     })->toArray(),
                 ];
             })->toArray(),
         ];
+
+        $payload = array_merge($payload, $this->catalogMetadata($movie));
 
         if ($isRestricted) {
             $payload['compliance_notice'] = $this->complianceNoticePayload();
@@ -568,11 +586,8 @@ class MovieController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
         if ($movie->mediaLibrary) {
             return [
@@ -604,5 +619,11 @@ class MovieController extends Controller
         }
 
         return null;
+    }
+
+    /** @return array<string, mixed> */
+    private function catalogMetadata(Movie|TVShow $content): array
+    {
+        return app(\App\Services\CatalogMetadataPresenter::class)->for($content);
     }
 }

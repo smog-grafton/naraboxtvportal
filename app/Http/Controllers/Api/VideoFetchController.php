@@ -504,6 +504,7 @@ class VideoFetchController extends Controller
         $publicUrl = (string) ($result['public_url'] ?? $url);
         $objectKey = isset($result['key']) ? (string) $result['key'] : $contaboService->objectKeyFromPublicUrl($publicUrl);
         $fileSize = isset($result['file_size']) ? (int) $result['file_size'] : null;
+        $inspection = is_array($result['inspection'] ?? null) ? $result['inspection'] : [];
         $videoSource = $this->upsertContaboObjectStorageSource(
             $url,
             $publicUrl,
@@ -513,6 +514,7 @@ class VideoFetchController extends Controller
             $quality,
             $format,
             $fileSize,
+            $inspection,
             $importMode,
             $contaboService
         );
@@ -544,6 +546,7 @@ class VideoFetchController extends Controller
         string $quality,
         string $format,
         ?int $fileSize,
+        array $inspection,
         string $fetchMode,
         ContaboObjectStorageService $contaboService
     ): VideoSource {
@@ -553,7 +556,7 @@ class VideoFetchController extends Controller
             : (pathinfo((string) parse_url($publicUrl, PHP_URL_PATH), PATHINFO_EXTENSION) ?: 'mp4');
 
         $metadata = array_merge((array) ($existingSource?->metadata ?? []), [
-            'provider' => 'contabo_object_storage',
+            'provider' => $contaboService->target()->provider,
             'fetch_status' => 'completed',
             'fetch_mode' => $fetchMode === 'queue' ? 'queue' : 'import_now',
             'storage_target' => 'contabo_object_storage',
@@ -566,6 +569,8 @@ class VideoFetchController extends Controller
             'download_url' => $publicUrl,
             'mp4_url' => $publicUrl,
             'playback_type' => strtolower($resolvedFormat) === 'm3u8' ? 'hls' : 'mp4',
+            'media_validation' => $inspection !== [] ? $inspection : null,
+            'media_validation_status' => $inspection !== [] ? 'passed' : 'skipped',
             'last_synced_at' => now()->toDateTimeString(),
         ]);
 
@@ -576,7 +581,15 @@ class VideoFetchController extends Controller
             'quality' => $quality !== '' ? $quality : 'auto',
             'format' => strtolower($resolvedFormat),
             'file_size' => $fileSize ?: $existingSource?->file_size,
+            'duration_seconds' => isset($inspection['duration_seconds'])
+                ? (int) round((float) $inspection['duration_seconds'])
+                : $existingSource?->duration_seconds,
             'is_active' => true,
+            'health_status' => $inspection !== [] ? 'healthy' : 'unknown',
+            'last_health_check_at' => $inspection !== [] ? now() : null,
+            'last_health_error' => null,
+            'consecutive_failures' => 0,
+            'verified_at' => $inspection !== [] ? now() : null,
             'storage_target_key' => $contaboService->targetKey(),
             'metadata' => $metadata,
         ];

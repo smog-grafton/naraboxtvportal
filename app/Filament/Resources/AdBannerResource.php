@@ -20,6 +20,20 @@ class AdBannerResource extends Resource
     protected static ?string $pluralModelLabel = 'Ad Banners';
     protected static ?string $navigationGroup = 'Monetization';
 
+    /** Where the website and the phone app can show a banner. Both read these exact keys. */
+    public const PLACES = [
+        'all' => 'Everywhere',
+        'home_top' => 'Home: below the hero',
+        'home_middle' => 'Home: middle',
+        'home_bottom' => 'Home: bottom',
+        'movies' => 'Movies page',
+        'series' => 'TV shows page',
+        'vjs' => 'VJ pages',
+        'title' => 'Movie and TV show pages',
+        'news' => 'News',
+        'search' => 'Search',
+    ];
+
     public static function form(Form $form): Form
     {
         return $form
@@ -53,7 +67,7 @@ class AdBannerResource extends Resource
                             ->image()
                             ->directory('banners')
                             ->maxSize(10240)
-                            ->helperText('Upload banner image (used when type = image).'),
+                            ->helperText('Used when the type is an image. A wide picture works best, about 1600 x 400.'),
                         Forms\Components\Textarea::make('script_content')
                             ->label('Script / HTML')
                             ->rows(6)
@@ -62,10 +76,16 @@ class AdBannerResource extends Resource
 
                 Forms\Components\Section::make('Placement & Targeting')
                     ->schema([
-                        Forms\Components\TextInput::make('placement')
+                        Forms\Components\Select::make('placement')
+                            ->label('Where it shows')
                             ->required()
-                            ->maxLength(255)
-                            ->helperText('Logical placement key, e.g. home_hero, home_sidebar, player_overlay.'),
+                            // A banner saved before this list existed keeps the word that was typed for it.
+                            ->options(fn (?AdBanner $record): array => self::PLACES + (filled($record?->placement) && ! isset(self::PLACES[$record->placement])
+                                ? [$record->placement => $record->placement.' (older name)']
+                                : []))
+                            ->default('home_top')
+                            ->native(false)
+                            ->helperText('A banner made for one place wins over a banner for everywhere.'),
                         Forms\Components\Select::make('platform')
                             ->label('Platform')
                             ->options([
@@ -74,6 +94,7 @@ class AdBannerResource extends Resource
                                 'web' => 'Web only',
                             ])
                             ->default('all')
+                            ->helperText('The phone app shows image banners only.')
                             ->required(),
                         Forms\Components\TextInput::make('width')
                             ->numeric()
@@ -108,6 +129,8 @@ class AdBannerResource extends Resource
                     ->searchable()
                     ->sortable(),
                 Tables\Columns\TextColumn::make('placement')
+                    ->label('Where')
+                    ->formatStateUsing(fn (?string $state): string => self::PLACES[$state] ?? (string) $state)
                     ->badge(),
                 Tables\Columns\TextColumn::make('platform')
                     ->badge(),

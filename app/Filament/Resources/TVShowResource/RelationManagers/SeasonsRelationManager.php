@@ -9,7 +9,8 @@ use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use App\Models\Season;
-use App\Models\Movie;
+use App\Filament\Support\EpisodeSourceActions;
+use App\Services\ContentCreation\LegacySeriesPlaceholder;
 use App\Models\Episode;
 
 class SeasonsRelationManager extends RelationManager
@@ -59,39 +60,10 @@ class SeasonsRelationManager extends RelationManager
             ->headerActions([
                 Tables\Actions\CreateAction::make()
                     ->mutateFormDataUsing(function (array $data): array {
-                        // Get the TV show
-                        $tvShow = $this->getOwnerRecord();
-                        
-                        // Find or create corresponding movie entry for this TV show
-                        $movie = Movie::where('media_type', 'SERIES')
-                            ->where('title', $tvShow->title)
-                            ->first();
-                        
-                        // If no movie entry exists, create one
-                        if (!$movie) {
-                            $movie = Movie::create([
-                                'title' => $tvShow->title,
-                                'slug' => $tvShow->slug,
-                                'description' => $tvShow->description,
-                                'thumbnail' => $tvShow->thumbnail,
-                                'backdrop' => $tvShow->backdrop,
-                                'rating' => $tvShow->rating,
-                                'release_date' => $tvShow->release_date,
-                                'category_id' => $tvShow->category_id,
-                                'vj_id' => $tvShow->vj_id,
-                                'media_type' => 'SERIES',
-                                'access_type' => $tvShow->access_type,
-                                'is_free' => $tvShow->is_free,
-                                'is_premium' => $tvShow->is_premium,
-                                'price_rent' => $tvShow->price_rent,
-                                'price_buy' => $tvShow->price_buy,
-                                'is_active' => $tvShow->is_active,
-                            ]);
-                        }
-                        
-                        // Set media_id
-                        $data['media_id'] = $movie->id;
-                        
+                        // Legacy seasons.media_id: resolved by this show's own
+                        // linkage and VJ, never by title alone.
+                        $data['media_id'] = app(LegacySeriesPlaceholder::class)->forShow($this->getOwnerRecord())->id;
+
                         return $data;
                     }),
             ])
@@ -197,6 +169,7 @@ class SeasonsRelationManager extends RelationManager
                             ->body('Episodes have been saved successfully.')
                             ->send();
                     }),
+                EpisodeSourceActions::addToSeason(),
                 Tables\Actions\EditAction::make(),
                 Tables\Actions\DeleteAction::make(),
             ])

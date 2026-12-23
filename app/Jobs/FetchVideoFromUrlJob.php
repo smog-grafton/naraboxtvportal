@@ -34,6 +34,7 @@ class FetchVideoFromUrlJob implements ShouldQueue
         public string $storageTarget = 'cdn',
         public ?string $storageTargetKey = null,
     ) {
+        $this->onQueue('contabo-imports');
     }
 
     public function handle(): void

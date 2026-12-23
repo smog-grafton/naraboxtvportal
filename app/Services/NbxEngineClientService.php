@@ -63,13 +63,12 @@ class NbxEngineClientService
             ];
         }
 
-        $absolutePath = Storage::disk($disk)->path($path);
-        $fileHandle = fopen($absolutePath, 'rb');
+        $fileHandle = Storage::disk($disk)->readStream($path);
         if (! is_resource($fileHandle)) {
             return [
                 'ok' => false,
                 'status_code' => 500,
-                'error' => 'Could not open selected upload file for NBX Engine.',
+                'error' => 'Could not stream the selected object-storage upload file to NBX Engine.',
                 'data' => null,
                 'body' => null,
             ];
@@ -98,7 +97,7 @@ class NbxEngineClientService
 
     public function discover(array $query): array
     {
-        return $this->normalizeResponse($this->client(5, 30)->get('/api/v1/nbx/discover', $query));
+        return $this->normalizeResponse($this->client(5, 30, retry: false)->get('/api/v1/nbx/discover', $query));
     }
 
     private function normalizeResponse(Response $response): array
@@ -117,7 +116,7 @@ class NbxEngineClientService
         ];
     }
 
-    private function client(?int $connectTimeout = null, ?int $timeout = null): PendingRequest
+    private function client(?int $connectTimeout = null, ?int $timeout = null, bool $retry = true): PendingRequest
     {
         $baseUrl = rtrim((string) config('services.nbx_engine.base_url', ''), '/');
         $token = (string) config('services.nbx_engine.api_key', '');
@@ -132,7 +131,7 @@ class NbxEngineClientService
         }
 
         $retryTimes = max(0, (int) config('services.nbx_engine.retry_times', 1));
-        if ($retryTimes > 0) {
+        if ($retry && $retryTimes > 0) {
             $request = $request->retry($retryTimes, max(0, (int) config('services.nbx_engine.retry_sleep_ms', 800)));
         }
 

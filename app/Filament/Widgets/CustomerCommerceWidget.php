@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Filament\Resources\PaymentTransactionResource;
 use App\Services\DashboardMetricsService;
 use Filament\Widgets\StatsOverviewWidget;
@@ -9,6 +10,8 @@ use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class CustomerCommerceWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 5;
 
     protected static ?string $pollingInterval = '60s';

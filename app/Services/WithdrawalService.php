@@ -21,7 +21,8 @@ class WithdrawalService
         private readonly IoTeCService $iotecService,
         private readonly CreatorAuditService $audit,
         private readonly CreatorCommunicationService $communications,
-        private readonly PartnerWalletService $partnerWallets
+        private readonly PartnerWalletService $partnerWallets,
+        private readonly WithdrawalPolicyService $policy
     ) {}
 
     public function requestWithdrawal(
@@ -36,14 +37,14 @@ class WithdrawalService
             ]);
         }
 
-        $settings = FinancialSetting::current();
-        if (! $settings) {
-            throw ValidationException::withMessages(['amount' => ['Financial settings are not configured.']]);
+        $settings = $this->policy->settings();
+        if (! $settings->withdrawalsEnabledFor('creator')) {
+            throw ValidationException::withMessages(['amount' => ['Creator withdrawals are currently disabled.']]);
         }
 
         $amountMinor = MoneyService::toMinor($amount);
-        $min = (int) ($settings->min_withdrawal_minor ?? MoneyService::toMinor((string) $settings->min_withdrawal_amount));
-        $max = $settings->max_withdrawal_minor !== null ? (int) $settings->max_withdrawal_minor : null;
+        $min = $settings->withdrawalMinimumMinor('creator');
+        $max = $settings->withdrawalMaximumMinor('creator');
         if ($amountMinor < $min || ($max !== null && $amountMinor > $max)) {
             throw ValidationException::withMessages([
                 'amount' => [$max
@@ -52,9 +53,15 @@ class WithdrawalService
             ]);
         }
 
-        if ($payoutMethod->user_id !== $user->id || ! $payoutMethod->is_verified) {
+        if ($payoutMethod->user_id !== $user->id || ! in_array($payoutMethod->method_type, ['mobile_money', 'bank'], true)) {
             throw ValidationException::withMessages([
-                'payout_method_id' => ['Use a verified payout method belonging to your account.'],
+                'payout_method_id' => ['Use a valid payout method belonging to your account.'],
+            ]);
+        }
+        if ($payoutMethod->method_type === 'mobile_money'
+            && ! IoTeCService::validatePhone((string) $payoutMethod->destination('phone_number'))) {
+            throw ValidationException::withMessages([
+                'payout_method_id' => ['The saved mobile-money number is not valid. Update it before withdrawing.'],
             ]);
         }
         if ($payoutMethod->withdrawal_hold_until?->isFuture()) {
@@ -77,14 +84,29 @@ class WithdrawalService
                 CreatorWithdrawalRequest::STATUS_APPROVED,
                 CreatorWithdrawalRequest::STATUS_PROCESSING,
             ])
-            ->exists();
-        if ($hasPending) {
+            ->count();
+        if ($hasPending >= max(1, (int) ($settings->maximum_pending_withdrawals ?? 1))) {
             throw ValidationException::withMessages(['amount' => ['You already have a withdrawal in progress.']]);
+        }
+
+        $cooldown = max(0, (int) ($settings->withdrawal_cooldown_minutes ?? 0));
+        if ($cooldown > 0 && CreatorWithdrawalRequest::where('user_id', $user->id)
+            ->where('beneficiary_type', 'creator')
+            ->whereIn('status', [CreatorWithdrawalRequest::STATUS_PAID, CreatorWithdrawalRequest::STATUS_FAILED, CreatorWithdrawalRequest::STATUS_REJECTED])
+            ->where('processed_at', '>=', now()->subMinutes($cooldown))
+            ->exists()) {
+            throw ValidationException::withMessages(['amount' => ['Please wait before making another creator withdrawal.']]);
         }
 
         $this->enforcePeriodLimits($user, $amountMinor, $settings);
 
-        return DB::transaction(function () use ($user, $payoutMethod, $amountMinor, $idempotencyKey) {
+        $calculation = $this->policy->calculate($amountMinor, 'creator');
+        if ($calculation['net_amount_minor'] <= 0) {
+            throw ValidationException::withMessages(['amount' => ['The withdrawal fee leaves no amount to pay out.']]);
+        }
+        $snapshot = $this->policy->snapshot($payoutMethod);
+
+        return DB::transaction(function () use ($user, $payoutMethod, $amountMinor, $idempotencyKey, $calculation, $snapshot) {
             $reference = 'WDR-'.strtoupper(Str::random(12));
             $request = CreatorWithdrawalRequest::create([
                 'user_id' => $user->id,
@@ -97,6 +119,8 @@ class WithdrawalService
                 'reference' => $reference,
                 'idempotency_key' => $idempotencyKey,
                 'requested_at' => now(),
+                ...$calculation,
+                'payout_snapshot' => $snapshot,
             ]);
             $this->wallets->reserve($user, $amountMinor, $reference);
             $this->audit->record('creator.withdrawal_requested', $user, $user, $request, [], [
@@ -125,59 +149,106 @@ class WithdrawalService
         if (! $adminUser->isAdmin()) {
             throw ValidationException::withMessages(['approval' => ['Only administrators may approve withdrawals.']]);
         }
-        if (! in_array($request->status, [
-            CreatorWithdrawalRequest::STATUS_PENDING,
-            CreatorWithdrawalRequest::STATUS_UNDER_REVIEW,
-        ], true)) {
-            return;
-        }
-
-        $request->update([
-            'status' => CreatorWithdrawalRequest::STATUS_APPROVED,
-            'approved_by' => $adminUser->id,
-            'approved_at' => now(),
-        ]);
-        $this->audit->record('creator.withdrawal_approved', $adminUser, $request->user, $request);
+        DB::transaction(function () use ($request, $adminUser): void {
+            $locked = CreatorWithdrawalRequest::query()->lockForUpdate()->findOrFail($request->id);
+            if (! in_array($locked->status, [
+                CreatorWithdrawalRequest::STATUS_PENDING,
+                CreatorWithdrawalRequest::STATUS_UNDER_REVIEW,
+            ], true)) {
+                return;
+            }
+            $locked->update([
+                'status' => CreatorWithdrawalRequest::STATUS_APPROVED,
+                'approved_by' => $adminUser->id,
+                'approved_at' => now(),
+            ]);
+        });
+        $request->refresh();
+        $this->audit->record($request->isPartnerWithdrawal() ? 'partner.withdrawal_approved' : 'creator.withdrawal_approved', $adminUser, $request->user, $request);
         $message = "Your withdrawal {$request->reference} was approved and is ready for processing.";
         $this->communications->notify(
             $request->user,
-            "creator-withdrawal:{$request->id}:approved",
-            'creator_withdrawal_approved',
+            ($request->isPartnerWithdrawal() ? 'partner' : 'creator')."-withdrawal:{$request->id}:approved",
+            $request->isPartnerWithdrawal() ? 'partner_withdrawal_approved' : 'creator_withdrawal_approved',
             'Withdrawal approved',
             $message,
-            '/creator/finance/withdraw',
+            $request->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
             ['message' => $message],
             'creator_payout'
         );
     }
 
+    public function approveAndPay(CreatorWithdrawalRequest $request, User $adminUser): void
+    {
+        $this->approve($request, $adminUser);
+        $this->process($request->fresh());
+    }
+
     public function process(CreatorWithdrawalRequest $request): void
     {
         $request->refresh();
-        if ($request->status !== CreatorWithdrawalRequest::STATUS_APPROVED) {
+        if (! in_array($request->status, [CreatorWithdrawalRequest::STATUS_APPROVED, CreatorWithdrawalRequest::STATUS_PROCESSING], true)) {
             return;
         }
 
-        $request->update(['status' => CreatorWithdrawalRequest::STATUS_PROCESSING]);
-        $settings = FinancialSetting::current();
-        $method = $request->payoutMethod;
+        $prepared = DB::transaction(function () use ($request): ?CreatorWithdrawalRequest {
+            $locked = CreatorWithdrawalRequest::query()->lockForUpdate()->findOrFail($request->id);
+            if ($locked->status === CreatorWithdrawalRequest::STATUS_APPROVED) {
+                $locked->update([
+                    'status' => CreatorWithdrawalRequest::STATUS_PROCESSING,
+                    'external_id' => $locked->external_id ?: strtolower($locked->beneficiary_type).'-withdrawal-'.$locked->id.'-'.Str::uuid(),
+                ]);
+            } elseif ($locked->status !== CreatorWithdrawalRequest::STATUS_PROCESSING || $locked->gateway_used) {
+                return null;
+            } elseif (! $locked->external_id) {
+                $locked->update(['external_id' => strtolower($locked->beneficiary_type).'-withdrawal-'.$locked->id.'-'.Str::uuid()]);
+            }
+
+            return $locked->fresh();
+        });
+        if (! $prepared) {
+            return;
+        }
+
+        $request = $prepared;
+        $settings = $this->policy->settings();
+        $balance = $request->isPartnerWithdrawal()
+            ? $this->partnerWallets->balances($request->user)
+            : $this->wallets->balances($request->user);
+        if ((int) ($balance['reserved_minor'] ?? 0) < $request->grossAmountMinor()) {
+            $this->markFailed($request, 'Reserved wallet funds no longer cover this withdrawal.');
+
+            return;
+        }
+        $snapshot = $request->payout_snapshot;
+        if (! is_array($snapshot) || $snapshot === []) {
+            if (! $request->payoutMethod) {
+                $this->markFailed($request, 'The withdrawal has no valid payout destination.');
+
+                return;
+            }
+            $snapshot = $this->policy->snapshot($request->payoutMethod);
+        }
         $iotec = CreatorPayoutOption::query()->where('key', 'iotec')->first();
-        if ($settings?->auto_payout_enabled
+        $automaticAvailable = $iotec
+            ? (bool) $iotec->is_enabled && ((bool) $iotec->is_configured || $this->iotec()->isConfigured())
+            : $this->iotec()->isConfigured();
+        if ($settings->auto_payout_enabled
             && $settings?->iotec_disbursement_enabled
-            && $iotec?->is_enabled
-            && $iotec?->is_configured
-            && $method?->is_verified) {
-            $this->initiateIoTec($request, $method);
+            && $automaticAvailable) {
+            $request->update(['gateway_used' => 'iotec']);
+            $this->initiateIoTec($request, $snapshot);
 
             return;
         }
 
-        if (! $settings?->manual_payout_enabled) {
+        if (! $settings->manual_payout_enabled) {
             $this->markFailed($request, 'No enabled payout route is available. An administrator must update the payout configuration.');
 
             return;
         }
 
+        $request->update(['gateway_used' => 'manual', 'provider_status' => 'awaiting_manual_confirmation']);
         CreatorPayoutAttempt::create([
             'withdrawal_request_id' => $request->id,
             'gateway' => 'manual',
@@ -187,60 +258,60 @@ class WithdrawalService
             'attempted_at' => now(),
             'notes' => 'An administrator must record the external payment reference and confirm settlement.',
         ]);
-        $request->update(['gateway_used' => 'manual', 'provider_status' => 'awaiting_manual_confirmation']);
         $message = "Your withdrawal {$request->reference} is being prepared for manual payout.";
         $this->communications->notify(
             $request->user,
-            "creator-withdrawal:{$request->id}:processing",
-            'creator_withdrawal_processing',
+            ($request->isPartnerWithdrawal() ? 'partner' : 'creator')."-withdrawal:{$request->id}:processing",
+            $request->isPartnerWithdrawal() ? 'partner_withdrawal_processing' : 'creator_withdrawal_processing',
             'Withdrawal is processing',
             $message,
-            '/creator/finance/withdraw',
+            $request->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
             ['message' => $message],
             'creator_payout'
         );
     }
 
-    private function initiateIoTec(CreatorWithdrawalRequest $request, CreatorPayoutMethod $method): void
+    private function initiateIoTec(CreatorWithdrawalRequest $request, array $snapshot): void
     {
-        $amountMinor = $this->amountMinor($request);
+        $amountMinor = $request->netAmountMinor();
         if ($amountMinor < 500) {
             $this->markFailed($request, 'ioTec minimum disbursement is 500 UGX.');
 
             return;
         }
 
-        if ($method->method_type === 'mobile_money') {
-            $phone = $method->destination('phone_number');
+        if (($snapshot['method_type'] ?? null) === 'mobile_money') {
+            $phone = $snapshot['phone_number'] ?? null;
             if (! $phone || ! IoTeCService::validatePhone($phone)) {
                 $this->markFailed($request, 'Invalid Uganda mobile-money destination.');
 
                 return;
             }
             $result = $this->iotec()->disburse(
-                $request->reference,
+                (string) $request->external_id,
                 $amountMinor,
                 IoTeCService::normalizePhone($phone),
-                $method->destination('account_name') ?? $request->user->name,
-                "Creator withdrawal {$request->reference}"
+                $snapshot['account_name'] ?? $request->user->name,
+                "NaraBox withdrawal {$request->external_id}",
+                "NaraBox payout {$request->external_id}"
             );
             $safeDestination = IoTeCService::maskPhone($phone);
-        } elseif ($method->method_type === 'bank') {
-            $accountName = $method->destination('account_name');
-            $accountNumber = $method->destination('account_number');
+        } elseif (($snapshot['method_type'] ?? null) === 'bank') {
+            $accountName = $snapshot['account_name'] ?? null;
+            $accountNumber = $snapshot['account_number'] ?? null;
             if (! $accountName || ! $accountNumber) {
                 $this->markFailed($request, 'Invalid bank payout destination.');
 
                 return;
             }
-            $metadata = $method->metadata ?? [];
+            $metadata = $snapshot;
             $result = $this->iotec()->bankDisburse(
-                $request->reference,
+                (string) $request->external_id,
                 $amountMinor,
                 $accountName,
                 $accountNumber,
                 $metadata['bank_id'] ?? null,
-                $method->bank_code ?? ($metadata['bank_identification_code'] ?? null)
+                $metadata['bank_code'] ?? ($metadata['bank_identification_code'] ?? null)
             );
             $safeDestination = '•••• '.substr($accountNumber, -4);
         } else {
@@ -256,7 +327,7 @@ class WithdrawalService
                 'destination' => $safeDestination,
                 'amount_minor' => $amountMinor,
                 'currency' => 'UGX',
-                'external_id' => $request->reference,
+                'external_id' => $request->external_id,
             ],
             'gateway_response' => $result,
             'status' => isset($result['error']) ? 'failed' : 'accepted',
@@ -265,6 +336,10 @@ class WithdrawalService
         ]);
 
         if (isset($result['error'])) {
+            if (($result['transport_error'] ?? false) === true) {
+                $request->update(['provider_status' => 'Unknown']);
+                return;
+            }
             $this->markFailed($request, (string) $result['error']);
 
             return;
@@ -282,40 +357,47 @@ class WithdrawalService
         $message = "Your withdrawal {$request->reference} was accepted by the payout provider and is processing.";
         $this->communications->notify(
             $request->user,
-            "creator-withdrawal:{$request->id}:processing",
-            'creator_withdrawal_processing',
+            ($request->isPartnerWithdrawal() ? 'partner' : 'creator')."-withdrawal:{$request->id}:processing",
+            $request->isPartnerWithdrawal() ? 'partner_withdrawal_processing' : 'creator_withdrawal_processing',
             'Withdrawal is processing',
             $message,
-            '/creator/finance/withdraw',
+            $request->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
             ['message' => $message],
             'creator_payout'
         );
+        if (($result['normalized'] ?? null) === 'success') {
+            $this->confirmPaid($request->fresh(), (string) $result['request_id'], null, true);
+        }
     }
 
     public function reconcile(CreatorWithdrawalRequest $request): CreatorWithdrawalRequest
     {
         if ($request->status !== CreatorWithdrawalRequest::STATUS_PROCESSING
-            || $request->gateway_used !== 'iotec'
-            || ! $request->gateway_reference) {
+            || $request->gateway_used !== 'iotec') {
             return $request;
         }
 
-        $result = $this->iotec()->getDisbursementStatus($request->gateway_reference);
+        $result = $request->external_id
+            ? $this->iotec()->getDisbursementStatusByExternalId($request->external_id)
+            : ['normalized' => 'unknown', 'error' => 'Withdrawal external reference is missing.'];
+        if (($result['normalized'] ?? 'unknown') === 'unknown' && $request->gateway_reference) {
+            $result = $this->iotec()->getDisbursementStatus($request->gateway_reference);
+        }
         $request->update([
             'provider_status' => $result['status'] ?? ($result['error'] ?? 'StatusCheckFailed'),
             'last_reconciled_at' => now(),
         ]);
         $request->payoutAttempts()->create([
             'gateway' => 'iotec',
-            'gateway_request' => ['status_for' => $request->gateway_reference],
+            'gateway_request' => ['status_for' => $request->external_id ?: $request->gateway_reference],
             'gateway_response' => $result,
             'status' => 'reconciliation',
-            'external_id' => $request->gateway_reference,
+            'external_id' => $request->gateway_reference ?: $request->external_id,
             'attempted_at' => now(),
         ]);
 
         if (($result['normalized'] ?? null) === 'success') {
-            $this->confirmPaid($request, $request->gateway_reference, null, true);
+            $this->confirmPaid($request, $request->gateway_reference ?: (string) $request->external_id, null, true);
         } elseif (($result['normalized'] ?? null) === 'failed') {
             $this->markFailed($request, (string) ($result['error'] ?? $result['status'] ?? 'Provider rejected the payout.'));
         }
@@ -325,7 +407,13 @@ class WithdrawalService
 
     public function applyProviderStatus(string $providerReference, string $status, array $payload): ?CreatorWithdrawalRequest
     {
-        $request = CreatorWithdrawalRequest::where('gateway_reference', $providerReference)->first();
+        $request = CreatorWithdrawalRequest::query()
+            ->where(function ($query) use ($providerReference): void {
+                $query->where('gateway_reference', $providerReference)
+                    ->orWhere('external_id', $providerReference)
+                    ->orWhere('reference', $providerReference);
+            })
+            ->first();
         if (! $request) {
             return null;
         }
@@ -386,7 +474,74 @@ class WithdrawalService
                 'creator_withdrawal_paid',
                 'Withdrawal paid',
                 $message,
-                '/creator/finance/withdraw',
+                $locked->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
+                ['message' => $message],
+                'creator_payout'
+            );
+        });
+    }
+
+    public function markManualPaid(CreatorWithdrawalRequest $request, array $data, User $admin): void
+    {
+        if (! $admin->isAdmin()) {
+            throw ValidationException::withMessages(['withdrawal' => ['Only administrators may record manual payouts.']]);
+        }
+
+        $paymentAmount = MoneyService::toMinor((string) ($data['amount'] ?? $request->netAmountMinor()));
+        if ($paymentAmount !== $request->netAmountMinor()) {
+            throw ValidationException::withMessages([
+                'amount' => ['Manual payout amount must equal the stored net payout amount.'],
+            ]);
+        }
+
+        DB::transaction(function () use ($request, $data, $admin, $paymentAmount): void {
+            $locked = CreatorWithdrawalRequest::query()->lockForUpdate()->findOrFail($request->id);
+            if ($locked->status === CreatorWithdrawalRequest::STATUS_PAID) {
+                return;
+            }
+            if (! in_array($locked->status, [
+                CreatorWithdrawalRequest::STATUS_PENDING,
+                CreatorWithdrawalRequest::STATUS_UNDER_REVIEW,
+                CreatorWithdrawalRequest::STATUS_APPROVED,
+                CreatorWithdrawalRequest::STATUS_PROCESSING,
+            ], true)) {
+                throw ValidationException::withMessages(['withdrawal' => ['This withdrawal cannot be marked manually paid.']]);
+            }
+
+            $locked->update([
+                'status' => CreatorWithdrawalRequest::STATUS_PROCESSING,
+                'gateway_used' => 'manual',
+                'provider_status' => 'manual_paid',
+                'approved_by' => $locked->approved_by ?: $admin->id,
+                'approved_at' => $locked->approved_at ?: now(),
+                'manual_payment_amount_minor' => $paymentAmount,
+                'manual_payment_method' => $data['payment_method'] ?? 'mobile_money',
+                'manual_payment_reference' => $data['external_reference'],
+                'manual_paid_by' => $admin->id,
+                'manual_paid_at' => $data['paid_at'] ?? now(),
+                'admin_notes' => $data['notes'] ?? null,
+                'meta' => array_merge($locked->meta ?? [], [
+                    'manual_recipient' => $data['recipient'] ?? null,
+                ]),
+            ]);
+            $this->completeReservation($locked);
+            $locked->update([
+                'status' => CreatorWithdrawalRequest::STATUS_PAID,
+                'processed_at' => $data['paid_at'] ?? now(),
+                'provider_confirmed_at' => null,
+            ]);
+            $this->audit->record('creator.withdrawal_manual_paid', $admin, $locked->user, $locked, [], [
+                'payment_amount_minor' => $paymentAmount,
+                'external_reference' => $data['external_reference'],
+            ]);
+            $message = "Withdrawal {$locked->reference} was paid manually.";
+            $this->communications->notify(
+                $locked->user,
+                "creator-withdrawal:{$locked->id}:paid",
+                'creator_withdrawal_paid',
+                'Withdrawal paid',
+                $message,
+                $locked->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
                 ['message' => $message],
                 'creator_payout'
             );
@@ -404,19 +559,31 @@ class WithdrawalService
             return;
         }
         DB::transaction(function () use ($request, $reason) {
-            $this->releaseReservation($request);
-            $request->update([
+            $locked = CreatorWithdrawalRequest::query()->lockForUpdate()->findOrFail($request->id);
+            if (in_array($locked->status, [
+                CreatorWithdrawalRequest::STATUS_FAILED,
+                CreatorWithdrawalRequest::STATUS_REJECTED,
+                CreatorWithdrawalRequest::STATUS_CANCELLED,
+                CreatorWithdrawalRequest::STATUS_PAID,
+            ], true)) {
+                return;
+            }
+
+            // Re-check under the same row lock used by confirmPaid(). A delayed Failed
+            // callback must never downgrade an already confirmed payout.
+            $this->releaseReservation($locked);
+            $locked->update([
                 'status' => CreatorWithdrawalRequest::STATUS_FAILED,
                 'failure_reason' => $reason,
                 'processed_at' => now(),
             ]);
             $this->communications->notify(
-                $request->user,
-                "creator-withdrawal:{$request->id}:failed:".sha1($reason),
+                $locked->user,
+                "creator-withdrawal:{$locked->id}:failed:".sha1($reason),
                 'creator_withdrawal_failed',
                 'Withdrawal needs attention',
                 $reason,
-                '/creator/finance/withdraw',
+                $locked->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
                 ['message' => $reason],
                 'creator_payout'
             );
@@ -433,19 +600,27 @@ class WithdrawalService
             return;
         }
         DB::transaction(function () use ($request, $reason) {
-            $this->releaseReservation($request);
-            $request->update([
+            $locked = CreatorWithdrawalRequest::query()->lockForUpdate()->findOrFail($request->id);
+            if (! in_array($locked->status, [
+                CreatorWithdrawalRequest::STATUS_PENDING,
+                CreatorWithdrawalRequest::STATUS_UNDER_REVIEW,
+                CreatorWithdrawalRequest::STATUS_APPROVED,
+            ], true)) {
+                return;
+            }
+            $this->releaseReservation($locked);
+            $locked->update([
                 'status' => CreatorWithdrawalRequest::STATUS_REJECTED,
                 'failure_reason' => $reason,
                 'admin_notes' => $reason,
             ]);
             $this->communications->notify(
-                $request->user,
-                "creator-withdrawal:{$request->id}:rejected:".sha1($reason),
+                $locked->user,
+                "creator-withdrawal:{$locked->id}:rejected:".sha1($reason),
                 'creator_withdrawal_rejected',
                 'Withdrawal request update',
                 $reason,
-                '/creator/finance/withdraw',
+                $locked->isPartnerWithdrawal() ? '/partner/payouts' : '/creator/finance/withdraw',
                 ['message' => $reason],
                 'creator_payout'
             );
@@ -458,8 +633,12 @@ class WithdrawalService
             throw ValidationException::withMessages(['withdrawal' => ['This withdrawal cannot be cancelled.']]);
         }
         DB::transaction(function () use ($request) {
-            $this->releaseReservation($request);
-            $request->update(['status' => CreatorWithdrawalRequest::STATUS_CANCELLED]);
+            $locked = CreatorWithdrawalRequest::query()->lockForUpdate()->findOrFail($request->id);
+            if (! $locked->isCancellable()) {
+                throw ValidationException::withMessages(['withdrawal' => ['This withdrawal cannot be cancelled.']]);
+            }
+            $this->releaseReservation($locked);
+            $locked->update(['status' => CreatorWithdrawalRequest::STATUS_CANCELLED]);
         });
     }
 
@@ -470,13 +649,14 @@ class WithdrawalService
 
     private function completeReservation(CreatorWithdrawalRequest $request): void
     {
+        $feeMinor = $request->feeAmountMinor();
         if ($request->isPartnerWithdrawal()) {
-            $this->partnerWallets->completeReservation($request->user, $this->amountMinor($request), $request->reference);
+            $this->partnerWallets->completeReservationWithFee($request->user, $request->grossAmountMinor(), $feeMinor, $request->reference);
 
             return;
         }
 
-        $this->wallets->completeReservation($request->user, $this->amountMinor($request), $request->reference);
+        $this->wallets->completeReservationWithFee($request->user, $request->grossAmountMinor(), $feeMinor, $request->reference);
     }
 
     private function releaseReservation(CreatorWithdrawalRequest $request): void

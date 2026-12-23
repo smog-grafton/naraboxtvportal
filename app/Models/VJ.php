@@ -79,6 +79,11 @@ class VJ extends Model
         return $this->hasMany(TVShow::class, 'vj_id');
     }
 
+    public function contentTemplates(): HasMany
+    {
+        return $this->hasMany(ContentTemplate::class, 'vj_id');
+    }
+
     public function claims(): MorphMany
     {
         return $this->morphMany(CreatorClaim::class, 'claimable');

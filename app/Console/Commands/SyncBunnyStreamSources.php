@@ -100,10 +100,16 @@ class SyncBunnyStreamSources extends Command
                 'format' => $hlsUrl !== '' ? 'm3u8' : ($source->format ?: 'mp4'),
                 'file_size' => $storageSize && $storageSize > 0 ? $storageSize : $source->file_size,
                 'duration_seconds' => $duration && $duration > 0 ? $duration : $source->duration_seconds,
-                'is_active' => $playbackUrl !== null && $playbackUrl !== '',
+                'is_active' => filled($playbackUrl) && $source->activationRequested()
+                    && ($metadata['requested_active'] ?? $source->is_active),
                 'metadata' => $metadata,
             ])->save();
 
+            if ($source->is_active && (string) $metadata['bunny_stream_status'] === '4'
+                && $source->sourceable?->publication_status === 'awaiting_source'
+                && ! app(\App\Services\ContentAutoActivationService::class)->playable($source)) {
+                app(\App\Services\MediaSourceHealthChecker::class)->check($source);
+            }
             $source->refresh()->syncToDownloadSource();
             $updated++;
         }

@@ -57,6 +57,8 @@ return [
     'iotec' => [
         'card_enabled' => (bool) env('IOTEC_CARD_ENABLED', true),
         'webhook_token' => env('IOTEC_WEBHOOK_TOKEN'),
+        'connect_timeout' => (int) env('IOTEC_CONNECT_TIMEOUT', 10),
+        'timeout' => (int) env('IOTEC_TIMEOUT', 30),
     ],
 
     'pawapay' => [
@@ -140,6 +142,27 @@ return [
         'connect_timeout' => (int) env('CONTABO_OBJECT_STORAGE_CONNECT_TIMEOUT', 30),
         'timeout' => (int) env('CONTABO_OBJECT_STORAGE_TIMEOUT', 21600),
         'min_fetch_bytes' => (int) env('CONTABO_OBJECT_STORAGE_MIN_FETCH_BYTES', 262144),
+        'validate_media' => (bool) env('MEDIA_VALIDATE_DIRECT_UPLOADS', false),
+        'ffprobe_binary' => env('MEDIA_FFPROBE_BINARY', 'ffprobe'),
+        'ffprobe_timeout' => (int) env('MEDIA_FFPROBE_TIMEOUT', 120),
+        'require_playback_compatibility' => (bool) env('MEDIA_REQUIRE_PLAYBACK_COMPATIBILITY', true),
+    ],
+
+    'downloads' => [
+        // Optional internal Nginx location for pre-object-storage legacy files.
+        // Example: /_narabox-protected-downloads/ mapped with `internal;` to
+        // storage/app/public. Leave blank until the Nginx location is deployed.
+        // Remote URLs are never proxied through PHP as a fallback.
+        'local_accel_internal_prefix' => env('DOWNLOAD_LOCAL_ACCEL_INTERNAL_PREFIX'),
+        'log_issued_urls' => (bool) env('DOWNLOAD_LOG_ISSUED_URLS', false),
+    ],
+
+    'media_access' => [
+        'log_decisions' => (bool) env('MEDIA_ACCESS_LOG_DECISIONS', false),
+    ],
+
+    'playback' => [
+        'log_response_metadata' => (bool) env('PLAYBACK_LOG_RESPONSE_METADATA', false),
     ],
 
     'contabo_api' => [
@@ -180,5 +203,11 @@ return [
     ],
 
     'worker_api_token' => (string) env('PORTAL_WORKER_API_TOKEN', ''),
+
+    'tmdb' => [
+        // New and saved titles fetch their logo, artwork and trailer from
+        // TMDB right after the admin response (no queue worker needed).
+        'auto_import_artwork' => env('TMDB_AUTO_IMPORT_ARTWORK', true),
+    ],
 
 ];

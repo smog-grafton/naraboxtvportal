@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Creator;
 use App\Models\CreatorPayoutMethod;
 use App\Models\CreatorWithdrawalRequest;
 use App\Services\WithdrawalService;
+use App\Services\IoTeCService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -107,11 +108,12 @@ class CreatorWithdrawalController extends CreatorBaseController
     private function formatWithdrawal(CreatorWithdrawalRequest $w): array
     {
         $method = $w->relationLoaded('payoutMethod') ? $w->payoutMethod : $w->payoutMethod;
-        $methodDisplay = $method
-            ? ($method->method_type === 'mobile_money'
-                ? ($method->masked_phone ?? 'Mobile Money')
-                : ($method->bank_name . ' ****' . substr($method->account_number ?? '', -4)))
-            : null;
+        $snapshot = $w->payout_snapshot ?? [];
+        $methodDisplay = ($snapshot['method_type'] ?? $method?->method_type) === 'mobile_money'
+            ? (! empty($snapshot['phone_number'])
+                ? IoTeCService::maskPhone((string) $snapshot['phone_number'])
+                : ($method?->masked_phone ?? 'Mobile Money'))
+            : ($method ? (($method->bank_name ?? 'Bank').' •••• '.substr((string) ($method->account_number ?? ''), -4)) : null);
 
         return [
             'id' => $w->id,
@@ -125,6 +127,14 @@ class CreatorWithdrawalController extends CreatorBaseController
             'processed_at' => $w->processed_at?->toIso8601String(),
             'failure_reason' => $w->failure_reason,
             'provider_status' => $w->provider_status,
+            'requested_amount_minor' => $w->grossAmountMinor(),
+            'fee_rate_bps' => (int) ($w->fee_rate_bps ?? 0),
+            'fee_rate_percent' => ((int) ($w->fee_rate_bps ?? 0)) / 100,
+            'fee_amount_minor' => $w->feeAmountMinor(),
+            'net_amount_minor' => $w->netAmountMinor(),
+            'payout_number' => ($w->payout_snapshot['phone_number'] ?? null)
+                ? IoTeCService::maskPhone((string) $w->payout_snapshot['phone_number'])
+                : $methodDisplay,
         ];
     }
 }

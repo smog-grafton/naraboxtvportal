@@ -14,6 +14,7 @@ class TvDeviceCode extends Model
 
     protected $fillable = [
         'tv_device_id',
+        'approved_by_device_id',
         'user_id',
         'user_code',
         'device_code_hash',

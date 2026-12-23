@@ -3,10 +3,14 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\UserRental;
-use App\Models\UserPurchase;
-use App\Models\UserSubscription;
 use App\Models\PaymentTransaction;
+use App\Models\UserPurchase;
+use App\Models\UserRental;
+use App\Models\UserSubscription;
+use App\Services\CatalogMetadataPresenter;
+use App\Services\PaymentLifecycleService;
+use App\Services\Storage\LaravelAssetUrlResolver;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 
@@ -17,6 +21,8 @@ use Illuminate\Support\Facades\Auth;
  */
 class DashboardController extends Controller
 {
+    public function __construct(private readonly PaymentLifecycleService $paymentLifecycle) {}
+
     /**
      * Get current user dashboard
      *
@@ -88,7 +94,7 @@ class DashboardController extends Controller
      *    {
      *      "id": 59,
      *      "media_id": 59,
-      *      "media_type": "MOVIE",
+     *      "media_type": "MOVIE",
      *      "title": "Five Nights at Freddy's 2",
      *      "thumbnail": "https://portal.naraboxtv.com/storage/tmdb/posters/tmdb_9c202836afbe63c95f5f4e02196a7701.jpg",
      *      "purchased_at": "2026-03-01T10:00:00+03:00"
@@ -112,7 +118,6 @@ class DashboardController extends Controller
      *    }
      *  ]
      * }
-     *
      * @response 401 {
      *  "error": "Unauthorized"
      * }
@@ -120,78 +125,16 @@ class DashboardController extends Controller
     public function index(Request $request)
     {
         $user = Auth::user();
-        if (!$user) {
+        if (! $user) {
             return response()->json(['error' => 'Unauthorized'], 401);
         }
 
-        // Get user's active subscription (ACTIVE status and not expired)
-        // First check new user_subscriptions table
-        $subscription = null;
-        $legacySubscription = null;
-        if (\Schema::hasTable('user_subscriptions')) {
-            // Check for expired subscriptions and update them
-            UserSubscription::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('expires_at', '<=', now())
-                ->update(['status' => 'EXPIRED']);
-            
-            // Get active subscription
-            $subscription = UserSubscription::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('expires_at', '>', now())
-                ->with('subscriptionPlan')
-                ->latest()
-                ->first();
-        }
-        
-        // Fallback to old subscriptions table if no active subscription found
-        if (!$subscription) {
-            $legacySubscription = \App\Models\Subscription::where('user_id', $user->id)
-                ->whereRaw("UPPER(status) = 'ACTIVE'")
-                ->where(function($query) {
-                    $query->whereNull('end_date')
-                          ->orWhere('end_date', '>', now());
-                })
-                ->latest()
-                ->first();
-        }
-            
-        // If no active subscription, get the latest one (even if expired) for display
-        if (!$subscription) {
-            $subscription = UserSubscription::where('user_id', $user->id)
-                ->with('subscriptionPlan')
-                ->latest()
-                ->first();
-        }
+        // Do not repair or expire subscriptions while rendering a dashboard.
+        // Playback, profile, TV and this page all use the same resolver.
+        $entitlement = app(\App\Services\SubscriptionEntitlementService::class)->resolve($user);
+        $subscription = $entitlement['subscription'];
+        $subscriptionIsActive = $entitlement['has_active_subscription'];
 
-        $subscriptionIsActive = $subscription
-            && $subscription->status === 'ACTIVE'
-            && $subscription->expires_at > now();
-        $hasSubscriptionLedger = UserSubscription::where('user_id', $user->id)->exists()
-            || \App\Models\Subscription::where('user_id', $user->id)->exists();
-        $manualPlanIsActive = ! $hasSubscriptionLedger
-            && strtoupper((string) $user->plan_status) === 'ACTIVE'
-            && strtoupper((string) $user->plan) !== 'FREE'
-            && (! $user->renewal_date || $user->renewal_date->isFuture());
-        
-        // Update user's plan_status if subscription is expired or doesn't exist
-        if (!$subscriptionIsActive && !$legacySubscription && !$manualPlanIsActive) {
-            // Check if user has any active subscription
-            $hasActiveSubscription = UserSubscription::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('expires_at', '>', now())
-                ->exists();
-            
-            if (!$hasActiveSubscription && $user->plan_status === 'ACTIVE') {
-                // Update user's plan_status to NONE or EXPIRED
-                $user->update([
-                    'plan_status' => 'NONE',
-                    'plan' => 'FREE',
-                    'renewal_date' => null,
-                ]);
-            }
-        }
-            
         // Check for pending subscription payments
         $pendingSubscriptionPayment = PaymentTransaction::where('user_id', $user->id)
             ->where('type', 'SUBSCRIPTION')
@@ -199,6 +142,11 @@ class DashboardController extends Controller
             ->with('subscriptionPlan')
             ->latest()
             ->first();
+        if ($pendingSubscriptionPayment
+            && $pendingSubscriptionPayment->paymentGateway?->type === 'AUTOMATIC'
+            && $this->paymentLifecycle->effectiveLocalStatus($pendingSubscriptionPayment) === 'stale') {
+            $pendingSubscriptionPayment = null;
+        }
 
         // Get rentals (active and expired)
         $rentals = UserRental::where('user_id', $user->id)
@@ -211,8 +159,7 @@ class DashboardController extends Controller
                     'id' => $rental->rentable_id,
                     'media_id' => $rental->rentable_id,
                     'media_type' => $rental->rentable_type === 'App\Models\Movie' ? 'MOVIE' : 'TV_SHOW',
-                    'title' => $rental->rentable->title ?? 'Unknown',
-                    'thumbnail' => $rental->rentable->thumbnail ?? '',
+                    ...$this->artwork($rental->rentable),
                     'expires_at' => $rental->expires_at->toIso8601String(),
                     'rented_at' => $rental->rented_at->toIso8601String(),
                 ];
@@ -227,8 +174,7 @@ class DashboardController extends Controller
                     'id' => $purchase->purchasable_id,
                     'media_id' => $purchase->purchasable_id,
                     'media_type' => $purchase->purchasable_type === 'App\Models\Movie' ? 'MOVIE' : 'TV_SHOW',
-                    'title' => $purchase->purchasable->title ?? 'Unknown',
-                    'thumbnail' => $purchase->purchasable->thumbnail ?? '',
+                    ...$this->artwork($purchase->purchasable),
                     'purchased_at' => $purchase->purchased_at->toIso8601String(),
                 ];
             });
@@ -243,7 +189,7 @@ class DashboardController extends Controller
                 if ($transaction->transactionable) {
                     $itemTitle = $transaction->transactionable->title ?? 'Unknown';
                 } elseif ($transaction->subscriptionPlan) {
-                    $itemTitle = $transaction->subscriptionPlan->name . ' Subscription';
+                    $itemTitle = $transaction->subscriptionPlan->name.' Subscription';
                 }
 
                 return [
@@ -252,6 +198,10 @@ class DashboardController extends Controller
                     'type' => $transaction->type,
                     'amount' => $transaction->amount,
                     'status' => $transaction->status,
+                    'state' => $this->paymentLifecycle->effectiveLocalStatus($transaction),
+                    'provider_status' => $transaction->provider_status,
+                    'provider_status_code' => $transaction->provider_status_code,
+                    'provider_status_message' => $transaction->provider_status_message,
                     'payment_gateway' => [
                         'id' => $transaction->paymentGateway->id ?? null,
                         'name' => $transaction->paymentGateway->name ?? 'Unknown',
@@ -270,91 +220,61 @@ class DashboardController extends Controller
         $watchHistory = [];
         if (method_exists($user, 'watchHistory')) {
             $watchHistory = $user->watchHistory()
-                ->with(['media', 'episode'])
+                ->with([
+                    'media' => fn ($query) => $query->withoutGlobalScopes()->with('vj'),
+                    'tvShow' => fn ($query) => $query->withoutGlobalScopes()->with('vj'),
+                    'episode.season.tvShow' => fn ($query) => $query->withoutGlobalScopes()->with('vj'),
+                ])
                 ->orderBy('last_watched_at', 'desc')
                 ->limit(20)
                 ->get()
+                ->filter(function ($history) {
+                    $content = $history->media_type === 'TV_SHOW'
+                        ? ($history->episode?->season?->tvShow ?? $history->tvShow)
+                        : $history->media;
+
+                    return $content && app(\App\Services\CatalogVisibilityService::class)->isVisible($content);
+                })
                 ->map(function ($history) {
-                    $media = $history->media;
-                    $thumb = $media?->thumbnail ?? '';
-                    if ($thumb !== '' && ! str_starts_with($thumb, 'http://') && ! str_starts_with($thumb, 'https://')) {
-                        $thumb = asset('storage/'.ltrim($thumb, '/'));
-                    }
+                    $media = $history->media_type === 'TV_SHOW'
+                        ? ($history->episode?->season?->tvShow ?? $history->tvShow)
+                        : $history->media;
+                    $isShow = $history->media_type === 'TV_SHOW';
+                    $episode = $isShow ? $history->episode : null;
 
                     return [
                         'id' => $history->media_id,
                         'media_id' => $history->media_id,
-                        'media_type' => $media?->media_type ?? 'MOVIE',
-                        'title' => $media?->title ?? 'Unknown',
-                        'thumbnail' => $thumb,
+                        // The history row knows; TV shows have no media_type of their own.
+                        'media_type' => $isShow ? 'TV_SHOW' : ($media?->media_type ?? 'MOVIE'),
+                        ...$this->artwork($media),
                         'episodeId' => $history->episode_id,
+                        'episode' => $episode ? [
+                            'season_number' => $episode->season?->number,
+                            'episode_number' => $episode->number,
+                            'title' => $episode->title,
+                            'thumbnail' => $this->imageUrl($episode->thumbnail),
+                        ] : null,
                         'progressSeconds' => $history->progress_seconds,
                         'totalSeconds' => $history->total_seconds,
                         'lastWatched' => $history->last_watched_at->toIso8601String(),
                     ];
-                })->toArray();
+                })->values()->toArray();
         }
 
-        // Determine plan display name and status
-        $planDisplayName = 'FREE'; // Default to FREE
-        $planStatus = 'NONE'; // Default to NONE
-        
-        if ($pendingSubscriptionPayment) {
-            $planDisplayName = $pendingSubscriptionPayment->subscriptionPlan->name ?? 'FREE';
-            $planStatus = 'PENDING';
-        } elseif ($subscriptionIsActive) {
-            $planDisplayName = $subscription->subscriptionPlan->name ?? 'PRO';
-            $planStatus = 'ACTIVE';
-        } elseif ($legacySubscription) {
-            $planDisplayName = $legacySubscription->plan ?? 'PRO';
-            $planStatus = 'ACTIVE';
-        } elseif ($manualPlanIsActive) {
-            $planDisplayName = $user->plan;
-            $planStatus = 'ACTIVE';
-        } else {
-            // No active subscription - check if user table has outdated status
-            if ($user->plan_status === 'ACTIVE') {
-                $planStatus = 'NONE';
-                $planDisplayName = 'FREE';
-            } else {
-                $planStatus = $user->plan_status ?? 'NONE';
-                $planDisplayName = $user->plan ?? 'FREE';
-            }
-        }
+        $planDisplayName = $entitlement['plan_name'];
+        $planStatus = $entitlement['effective_status'];
+        $subscriptionPayload = array_merge(
+            collect($entitlement)->except('subscription', 'has_active_subscription')->all(),
+            [
+                // Legacy app aliases retained while richer authoritative fields
+                // above distinguish ACTIVE, SCHEDULED, EXPIRED and CANCELLED.
+                'plan' => $entitlement['plan_name'],
+                'status' => $entitlement['effective_status'],
+                'shared' => $entitlement['is_shared'],
+            ],
+        );
 
-        $subscriptionPayload = null;
-        if ($subscriptionIsActive) {
-            $subscriptionPayload = [
-                'plan' => $subscription->subscriptionPlan->name ?? 'Unknown',
-                'status' => 'ACTIVE',
-                'started_at' => $subscription->started_at?->toIso8601String(),
-                'expires_at' => $subscription->expires_at?->toIso8601String(),
-            ];
-        } elseif ($legacySubscription) {
-            $subscriptionPayload = [
-                'plan' => $legacySubscription->plan ?? 'PRO',
-                'status' => 'ACTIVE',
-                'started_at' => $legacySubscription->start_date?->toIso8601String(),
-                'expires_at' => $legacySubscription->end_date?->toIso8601String(),
-            ];
-        } elseif ($manualPlanIsActive) {
-            $subscriptionPayload = [
-                'plan' => $user->plan,
-                'status' => 'ACTIVE',
-                'started_at' => null,
-                'expires_at' => $user->renewal_date?->toIso8601String(),
-            ];
-        } elseif ($subscription) {
-            // Preserve the latest inactive ledger entry so clients can show an
-            // accurate Expired/Cancelled state and its historical end date.
-            $subscriptionPayload = [
-                'plan' => $subscription->subscriptionPlan->name ?? 'Unknown',
-                'status' => strtoupper((string) $subscription->status),
-                'started_at' => $subscription->started_at?->toIso8601String(),
-                'expires_at' => $subscription->expires_at?->toIso8601String(),
-            ];
-        }
-        
         return response()->json([
             'user' => [
                 'id' => $user->id,
@@ -364,9 +284,7 @@ class DashboardController extends Controller
                 'avatar' => $user->avatar,
                 'plan' => $planDisplayName,
                 'planStatus' => $planStatus,
-                'renewalDate' => $subscriptionIsActive
-                    ? $subscription->expires_at->format('Y-m-d')
-                    : ($legacySubscription?->end_date?->format('Y-m-d') ?? $user->renewal_date?->format('Y-m-d')),
+                'renewalDate' => $entitlement['expires_at'] ? now()->parse($entitlement['expires_at'])->format('Y-m-d') : null,
             ],
             'subscription' => $subscriptionPayload,
             'pending_subscription' => $pendingSubscriptionPayment ? [
@@ -383,6 +301,29 @@ class DashboardController extends Controller
             'rentals' => $rentals,
             'purchases' => $purchases,
             'transactions' => $transactions,
-        ]);
+        ])->header('Cache-Control', 'private, no-store')
+            ->header('Vary', 'Authorization, X-NaraBox-Platform');
+    }
+
+    /**
+     * What a card needs to show a title the way the rest of the catalogue does.
+     *
+     * @return array{title: string, slug: ?string, thumbnail: string, backdrop: ?string, logo: ?string, vj: ?string}
+     */
+    private function artwork(?Model $title): array
+    {
+        return [
+            'title' => $title?->title ?? 'Unknown',
+            'slug' => $title?->slug,
+            'thumbnail' => $this->imageUrl($title?->thumbnail) ?? '',
+            'backdrop' => $this->imageUrl($title?->backdrop),
+            'logo' => CatalogMetadataPresenter::logoUrl($title?->logo),
+            'vj' => $title?->vj?->name,
+        ];
+    }
+
+    private function imageUrl(?string $path): ?string
+    {
+        return $path === null || trim($path) === '' ? null : app(LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 }

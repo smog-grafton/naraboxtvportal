@@ -15,7 +15,8 @@ class SendAdminAlertJob implements ShouldQueue
 
     public function __construct(public int $alertId)
     {
-        $this->onQueue('communications');
+        $this->onConnection((string) config('queue.priorities.connections.communications', 'database-communications'));
+        $this->onQueue((string) config('queue.priorities.communications', 'communications'));
     }
 
     public function handle(AdminAlertService $adminAlertService): void

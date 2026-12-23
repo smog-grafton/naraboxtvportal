@@ -42,8 +42,8 @@
     <link rel="icon" type="image/png" href="{{ config('app.url') }}/assets/images/logo/nb-white.png">
     
     {{-- Preconnect for performance --}}
-    <link rel="preconnect" href="{{ config('app.frontend_url', 'https://naraboxtv.com') }}">
-    <link rel="dns-prefetch" href="{{ config('app.frontend_url', 'https://naraboxtv.com') }}">
+    <link rel="preconnect" href="{{ app(\App\Services\FrontendUrlService::class)->baseUrl() }}">
+    <link rel="dns-prefetch" href="{{ app(\App\Services\FrontendUrlService::class)->baseUrl() }}">
     
     {{-- Next.js will hydrate this --}}
     <style>
@@ -116,7 +116,7 @@
                     nextJsPath = nextJsPath.replace('/vj/', '/vjs/');
                 }
                 
-                const nextJsUrl = {{ json_encode(rtrim(config('app.frontend_url', 'https://naraboxtv.com'), '/')) }} + nextJsPath + queryString;
+                const nextJsUrl = {{ json_encode(app(\App\Services\FrontendUrlService::class)->baseUrl()) }} + nextJsPath + queryString;
                 
                 // Longer delay to ensure meta tags are read by browser before redirect
                 setTimeout(function() {

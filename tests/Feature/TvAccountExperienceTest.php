@@ -95,6 +95,6 @@ class TvAccountExperienceTest extends TestCase
             ->assertJsonPath('subscription.plan', 'Monthly Access')
             ->assertJsonPath('subscription.status', 'EXPIRED')
             ->assertJsonPath('subscription.expires_at', $expiredAt->toIso8601String())
-            ->assertJsonPath('user.planStatus', 'NONE');
+            ->assertJsonPath('user.planStatus', 'EXPIRED');
     }
 }

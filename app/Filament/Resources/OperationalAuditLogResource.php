@@ -12,9 +12,13 @@ use Filament\Tables\Table;
 class OperationalAuditLogResource extends Resource
 {
     protected static ?string $model = OperationalAuditLog::class;
+
     protected static ?string $navigationIcon = 'heroicon-o-clipboard-document-check';
+
     protected static ?string $navigationGroup = 'Operations';
+
     protected static ?string $navigationLabel = 'Audit log';
+
     protected static ?int $navigationSort = 4;
 
     public static function form(Form $form): Form
@@ -58,7 +62,7 @@ class OperationalAuditLogResource extends Resource
 
     public static function canViewAny(): bool
     {
-        return auth()->user()?->isAdmin() === true;
+        return parent::canViewAny();
     }
 
     public static function canCreate(): bool

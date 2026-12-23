@@ -53,7 +53,11 @@ return [
     // refresh token. Existing legacy tokens remain valid until explicitly
     // revoked, which avoids signing out users during the rollout.
     'access_token_expiration' => env('SANCTUM_ACCESS_TOKEN_EXPIRATION', 60),
-    'refresh_token_expiration' => env('SANCTUM_REFRESH_TOKEN_EXPIRATION', 43200),
+    // Six months by default keeps a trusted phone/TV paired through normal
+    // inactivity while the one-time rotating refresh token still limits replay.
+    // Set a shorter value in production only when that is an intentional
+    // account-security policy.
+    'refresh_token_expiration' => env('SANCTUM_REFRESH_TOKEN_EXPIRATION', 259200),
 
     /*
     |--------------------------------------------------------------------------

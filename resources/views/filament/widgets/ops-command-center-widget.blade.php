@@ -5,7 +5,7 @@
         </x-slot>
 
         <x-slot name="description">
-            Safe dashboard buttons for playback repair, legacy source recovery, NBX/CDN sync, queues, payment reconciliation, and subscription cleanup.
+            Tools available to your role for maintaining platform operations.
         </x-slot>
 
         <div class="flex flex-wrap gap-3">

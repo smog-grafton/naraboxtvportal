@@ -3,30 +3,38 @@
 namespace App\Filament\Resources;
 
 use App\Filament\Resources\VJResource\Pages;
+use App\Filament\Resources\VJResource\RelationManagers\ClaimsRelationManager;
+use App\Filament\Resources\VJResource\RelationManagers\MoviesRelationManager;
+use App\Filament\Resources\VJResource\RelationManagers\OwnershipHistoryRelationManager;
+use App\Filament\Resources\VJResource\RelationManagers\TVShowsRelationManager;
+use App\Models\CreatorEarning;
+use App\Models\Movie;
+use App\Models\TVShow;
+use App\Models\User;
 use App\Models\VJ;
-use App\Models\Genre;
 use Filament\Forms;
 use Filament\Forms\Form;
+use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
-use Illuminate\Support\Str;
 use Illuminate\Database\Eloquent\Model;
-use Filament\Notifications\Notification;
-use App\Filament\Resources\VJResource\RelationManagers\ClaimsRelationManager;
-use App\Filament\Resources\VJResource\RelationManagers\MoviesRelationManager;
-use App\Filament\Resources\VJResource\RelationManagers\TVShowsRelationManager;
-use App\Filament\Resources\VJResource\RelationManagers\OwnershipHistoryRelationManager;
+use Illuminate\Support\Str;
 
 class VJResource extends Resource
 {
     protected static ?string $model = VJ::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-microphone';
+
     protected static ?string $navigationLabel = 'VJs';
+
     protected static ?string $modelLabel = 'VJ';
+
     protected static ?string $pluralModelLabel = 'VJs';
+
     protected static ?string $navigationGroup = 'Content Management';
+
     protected static ?int $navigationSort = 4;
 
     public static function form(Form $form): Form
@@ -61,12 +69,12 @@ class VJResource extends Resource
                             ->relationship('user', 'name')
                             ->searchable()
                             ->preload()
-                            ->helperText('Link only after an approved identity claim.'),
+                            ->helperText('Optional. Leave blank for NaraBox Managed VJs; only future title revenue follows a newly linked creator.'),
                     ])->columns(2),
 
                 Forms\Components\Section::make('Media')
                     ->schema([
-                        Forms\Components\FileUpload::make('image')
+                        \App\Filament\Forms\PublicMediaUpload::make('image')
                             ->label('Profile Image')
                             ->image()
                             ->directory('vjs/profiles')
@@ -78,7 +86,7 @@ class VJResource extends Resource
                             ->required()
                             ->helperText('Upload a square profile image (recommended: 400x400px)')
                             ->columnSpanFull(),
-                        Forms\Components\FileUpload::make('banner')
+                        \App\Filament\Forms\PublicMediaUpload::make('banner')
                             ->label('Banner Image')
                             ->image()
                             ->directory('vjs/banners')
@@ -173,7 +181,7 @@ class VJResource extends Resource
     {
         return $table
             ->columns([
-                Tables\Columns\ImageColumn::make('image')
+                \App\Filament\Forms\PublicMediaColumn::make('image')
                     ->label('Photo')
                     ->size(50)
                     ->circular(),
@@ -181,6 +189,28 @@ class VJResource extends Resource
                     ->searchable()
                     ->sortable()
                     ->weight('bold'),
+                Tables\Columns\TextColumn::make('ownership_type')
+                    ->label('Ownership')
+                    ->state(fn (VJ $record) => $record->user_id ? 'Creator Managed' : 'NaraBox Managed')
+                    ->badge()
+                    ->color(fn (string $state) => $state === 'Creator Managed' ? 'success' : 'gray'),
+                Tables\Columns\TextColumn::make('revenue_beneficiary')
+                    ->label('Revenue beneficiary')
+                    ->state(fn (VJ $record) => $record->user?->name ?? 'NaraBox'),
+                Tables\Columns\TextColumn::make('movies_count')->counts('movies')->label('Movies')->sortable(),
+                Tables\Columns\TextColumn::make('tv_shows_count')->counts('tvShows')->label('Shows')->sortable(),
+                Tables\Columns\TextColumn::make('revenue_generated')
+                    ->label('Revenue')
+                    ->state(fn (VJ $record) => static::earningsFor($record, 'gross_amount_minor'))
+                    ->money('UGX'),
+                Tables\Columns\TextColumn::make('creator_earnings')
+                    ->label('Creator earnings')
+                    ->state(fn (VJ $record) => $record->user_id ? static::earningsFor($record, 'creator_amount_minor') : 0)
+                    ->money('UGX'),
+                Tables\Columns\TextColumn::make('narabox_earnings')
+                    ->label('NaraBox earnings')
+                    ->state(fn (VJ $record) => static::earningsFor($record, 'platform_amount_minor'))
+                    ->money('UGX'),
                 Tables\Columns\TextColumn::make('rating')
                     ->sortable()
                     ->badge()
@@ -218,8 +248,43 @@ class VJResource extends Resource
                     ->label('Featured'),
             ])
             ->actions([
-                Tables\Actions\ViewAction::make(),
                 Tables\Actions\EditAction::make(),
+                Tables\Actions\Action::make('link_creator')
+                    ->label('Link Creator')
+                    ->icon('heroicon-o-link')
+                    ->visible(fn (VJ $record) => ! $record->user_id)
+                    ->form([
+                        Forms\Components\Select::make('user_id')->label('Creator account')
+                            ->options(fn () => User::query()->orderBy('name')->limit(1000)->pluck('name', 'id')->all())
+                            ->searchable()->required(),
+                    ])
+                    ->action(function (VJ $record, array $data): void {
+                        $record->update(['user_id' => $data['user_id']]);
+                        Notification::make()->title('VJ linked to creator')->success()->send();
+                    }),
+                Tables\Actions\Action::make('unlink_creator')
+                    ->label('Unlink Creator')
+                    ->icon('heroicon-o-link-slash')
+                    ->color('warning')
+                    ->requiresConfirmation()
+                    ->visible(fn (VJ $record) => (bool) $record->user_id)
+                    ->action(function (VJ $record): void {
+                        $record->update(['user_id' => null]);
+                        Notification::make()->title('VJ is now NaraBox Managed')->success()->send();
+                    }),
+                Tables\Actions\Action::make('view_creator')
+                    ->label('View Creator')
+                    ->icon('heroicon-o-user')
+                    ->url('/admin/creators')
+                    ->visible(fn (VJ $record) => (bool) $record->user_id),
+                Tables\Actions\Action::make('view_revenue')
+                    ->label('View Revenue')
+                    ->icon('heroicon-o-currency-dollar')
+                    ->url('/admin/creator-earnings'),
+                Tables\Actions\Action::make('view_titles')
+                    ->label('View Titles')
+                    ->icon('heroicon-o-film')
+                    ->url(fn (VJ $record) => "/admin/vjs/{$record->id}/edit"),
                 Tables\Actions\DeleteAction::make(),
             ])
             ->bulkActions([
@@ -269,5 +334,21 @@ class VJResource extends Resource
             ClaimsRelationManager::class,
             OwnershipHistoryRelationManager::class,
         ];
+    }
+
+    private static function earningsFor(VJ $vj, string $column): int
+    {
+        $movieIds = $vj->movies()->select('id');
+        $showIds = $vj->tvShows()->select('id');
+
+        return (int) CreatorEarning::query()
+            ->where(function ($query) use ($movieIds, $showIds): void {
+                $query->where(function ($movies) use ($movieIds): void {
+                    $movies->where('earnable_type', Movie::class)->whereIn('earnable_id', $movieIds);
+                })->orWhere(function ($shows) use ($showIds): void {
+                    $shows->where('earnable_type', TVShow::class)->whereIn('earnable_id', $showIds);
+                });
+            })
+            ->sum($column);
     }
 }

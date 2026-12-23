@@ -3,16 +3,20 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\ReconcilePaymentTransaction;
+use App\Models\CreatorWithdrawalRequest;
 use App\Models\Movie;
 use App\Models\PaymentGateway;
 use App\Models\PaymentTransaction;
 use App\Models\SubscriptionPlan;
 use App\Models\TVShow;
+use App\Services\FrontendUrlService;
 use App\Services\IoTeCService;
-use App\Services\PaymentApprovalService;
+use App\Services\PaymentLifecycleService;
 use App\Services\WithdrawalService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -22,6 +26,11 @@ use Illuminate\Support\Str;
  */
 class IoTeCController extends Controller
 {
+    public function __construct(
+        private readonly FrontendUrlService $frontendUrls,
+        private readonly PaymentLifecycleService $lifecycle,
+    ) {}
+
     /**
      * Validate return_url: same-origin only (relative path or same host as frontend).
      */
@@ -37,8 +46,7 @@ class IoTeCController extends Controller
         if (str_starts_with($returnUrl, '/') && ! str_starts_with($returnUrl, '//')) {
             return $returnUrl;
         }
-        $frontendUrl = config('app.frontend_url', env('FRONTEND_URL', 'http://localhost:3000'));
-        $frontendHost = parse_url($frontendUrl, PHP_URL_HOST);
+        $frontendHost = $this->frontendUrls->host();
         $parsed = parse_url($returnUrl);
         $host = $parsed['host'] ?? null;
         if ($host && strtolower($host) === strtolower($frontendHost)) {
@@ -62,7 +70,7 @@ class IoTeCController extends Controller
      *
      * Frontend should:
      * - Call this endpoint when the user chooses a payment method
-     * - For `mobile_money`: poll `POST /api/v1/iotec/status` with the returned `transaction_ref`
+     * - For `mobile_money`: poll `GET /api/v1/payments/{transaction_ref}/status`
      * - For `card`: open `card_redirect_url`, then poll the same status endpoint once the
      *   provider redirects back — a redirect alone never grants access.
      *
@@ -164,6 +172,25 @@ class IoTeCController extends Controller
 
         $txRef = 'NBX-IOT-'.strtoupper(Str::random(10)).'-'.time();
 
+        $retryOf = PaymentTransaction::query()
+            ->where('user_id', $user->id)
+            ->where('payment_gateway_id', $gateway->id)
+            ->where('type', $request->type)
+            ->where('status', 'PENDING')
+            ->when($transactionable, fn ($query) => $query
+                ->where('transactionable_type', get_class($transactionable))
+                ->where('transactionable_id', $transactionable->id))
+            ->when($subscriptionPlan, fn ($query) => $query->where('subscription_plan_id', $subscriptionPlan->id))
+            ->where(function ($query): void {
+                $query->whereIn('local_status', ['stale', 'unknown'])
+                    ->orWhere(function ($query): void {
+                        $query->whereNull('local_status')
+                            ->where('created_at', '<=', now()->subMinutes((int) config('payments.iotec.mobile_money_stale_minutes', 5)));
+                    });
+            })
+            ->latest('id')
+            ->first();
+
         $transaction = PaymentTransaction::create([
             'user_id' => $user->id,
             'payment_gateway_id' => $gateway->id,
@@ -173,8 +200,18 @@ class IoTeCController extends Controller
             'transactionable_id' => $transactionable ? $transactionable->id : null,
             'subscription_plan_id' => $subscriptionPlan?->id,
             'transaction_ref' => $txRef,
+            'external_reference' => $txRef,
             'amount' => $amount,
             'status' => 'PENDING',
+            'local_status' => 'initiating',
+            'fulfillment_status' => 'pending',
+            'retry_of_transaction_id' => $retryOf?->id,
+            'raw_request' => [
+                'externalId' => $txRef,
+                'amount' => $amount,
+                'currency' => 'UGX',
+                'category' => $method === 'card' ? 'Card' : 'MobileMoney',
+            ],
             'meta' => $meta,
             'provider_code' => $method === 'card' ? 'IOTEC_CARD' : 'IOTEC',
         ]);
@@ -186,8 +223,10 @@ class IoTeCController extends Controller
         $payerNote = $request->type === 'RENT' ? 'Rent: '.($transactionable?->title ?? '') : ($request->type === 'BUY' ? 'Buy: '.($transactionable?->title ?? '') : 'Subscription: '.($subscriptionPlan?->name ?? ''));
 
         if ($method === 'card') {
-            $frontendUrl = rtrim((string) config('app.frontend_url', env('FRONTEND_URL', 'http://localhost:3000')), '/');
-            $cardRedirectTarget = $frontendUrl.'/payment/callback?tx_ref='.urlencode($txRef).'&provider=iotec';
+            $cardRedirectTarget = $this->frontendUrls->url('/payment/callback', [
+                'tx_ref' => $txRef,
+                'provider' => 'iotec',
+            ]);
             // ioTec/PegPay's hosted card form renders `payeeNote` as the "Item Description"
             // line, not `payerNote` — pass the same title + purchase-type text to both so the
             // customer sees what they're paying for instead of a generic "NaraBox".
@@ -197,22 +236,57 @@ class IoTeCController extends Controller
         }
 
         if (isset($result['error'])) {
-            $transaction->update([
-                'status' => 'FAILED',
-                'failure_reason' => $result['error'],
-                'gateway_response' => $result,
-                'raw_response' => $result,
-            ]);
+            if (($result['transport_error'] ?? false) === true) {
+                $this->lifecycle->recordProviderResponse($transaction, [
+                    'normalized' => 'unknown',
+                    'error' => $result['error'],
+                    'raw' => $result,
+                ], 'initiation', false);
+                ReconcilePaymentTransaction::dispatch($transaction->id)->delay(now()->addSeconds(10));
+
+                return response()->json([
+                    'transaction_ref' => $txRef,
+                    'payment_id' => $transaction->id,
+                    'status' => 'UNKNOWN',
+                    'state' => 'unknown',
+                    'can_retry' => false,
+                    'message' => 'We could not confirm whether the payment request was created. We will check it automatically before another attempt.',
+                ], 202);
+            }
+
+            $this->lifecycle->recordProviderResponse($transaction, [
+                'normalized' => 'failed',
+                'error' => $result['error'],
+                'raw' => $result,
+            ], 'initiation', false);
 
             return response()->json(['error' => $result['error']], 400);
         }
 
         $transaction->update([
             'gateway_transaction_id' => $result['request_id'],
-            'external_reference' => $result['request_id'],
+            // Keep NaraBox's external reference stable. It is the idempotent recovery key
+            // used when the request timed out before ioTec returned its request id.
+            'external_reference' => $txRef,
             'gateway_response' => $result['raw'] ?? $result,
             'raw_response' => $result['raw'] ?? $result,
         ]);
+        $transaction = $this->lifecycle->markInitiated($transaction->fresh(), $result);
+        ReconcilePaymentTransaction::dispatch($transaction->id)->delay(now()->addSeconds(10));
+
+        // Some providers can reject an initiation synchronously. Do not tell the
+        // client that a prompt/card flow is pending when the provider already gave
+        // us a definitive failure.
+        if ($transaction->status === 'FAILED' || $transaction->status === 'CANCELLED') {
+            return response()->json([
+                'transaction_ref' => $txRef,
+                'payment_id' => $transaction->id,
+                'status' => strtolower($transaction->status),
+                'state' => 'failed',
+                'can_retry' => true,
+                'message' => $transaction->failure_reason ?? 'The payment provider rejected this request.',
+            ], 400);
+        }
 
         if ($method === 'card') {
             if (empty($result['card_redirect_url'])) {
@@ -226,6 +300,8 @@ class IoTeCController extends Controller
                 'transaction_ref' => $txRef,
                 'payment_id' => $transaction->id,
                 'status' => 'PENDING',
+                'state' => $transaction->local_status,
+                'can_retry' => false,
                 'amount' => $amount,
                 'original_amount' => (int) data_get($transaction->meta, 'original_amount_minor', $amount),
                 'discount_amount' => (int) data_get($transaction->meta, 'discount_amount_minor', 0),
@@ -240,10 +316,12 @@ class IoTeCController extends Controller
             'transaction_ref' => $txRef,
             'payment_id' => $transaction->id,
             'status' => 'PENDING',
+            'state' => $transaction->local_status,
+            'can_retry' => false,
             'amount' => $amount,
             'original_amount' => (int) data_get($transaction->meta, 'original_amount_minor', $amount),
             'discount_amount' => (int) data_get($transaction->meta, 'discount_amount_minor', 0),
-            'message' => 'Prompt sent to '.$masked,
+            'message' => 'Payment request created. If a prompt appears on '.$masked.', approve it to continue.',
         ]);
     }
 
@@ -251,6 +329,8 @@ class IoTeCController extends Controller
      * Poll ioTec Pay payment status
      *
      * Polls the current status of an ioTec payment created via `POST /iotec/initiate`.
+     * New clients should use the normalized `GET /payments/{transaction_ref}/status`
+     * endpoint; this legacy endpoint remains compatible with existing clients.
      *
      * Normalized statuses:
      * - `success`   → payment completed, access granted, `redirect_url` provided
@@ -309,58 +389,33 @@ class IoTeCController extends Controller
             return response()->json(['error' => 'Transaction not found'], 404);
         }
 
-        $redirectUrl = $this->getRedirectUrl($transaction);
-
-        if (in_array($transaction->status, ['SUCCESS', 'FAILED', 'CANCELLED'], true)) {
-            $normalized = strtolower($transaction->status);
-            if ($normalized === 'success') {
-                if (! $transaction->access_granted_at) {
-                    PaymentApprovalService::grantAccess($transaction);
-                }
-
-                return response()->json(['status' => 'success', 'redirect_url' => $redirectUrl]);
-            }
-
-            return response()->json([
-                'status' => $normalized,
-                'redirect_url' => $redirectUrl,
-                'message' => $transaction->status === 'FAILED' ? 'Payment failed' : 'Payment cancelled',
-            ]);
+        if ($this->lifecycle->shouldPoll($transaction)) {
+            // Keep the customer-facing status path self-healing when a deployment's
+            // queue worker is delayed or temporarily unavailable. The job lock and
+            // its due-time guard prevent concurrent browser polls from hammering ioTec;
+            // the job schedules the next progressive background check when still pending.
+            ReconcilePaymentTransaction::dispatchSync($transaction->id);
+            $transaction->refresh();
         }
 
-        $gateway = $transaction->paymentGateway;
-        $service = new IoTeCService($gateway);
-        $statusResult = $service->getStatus($transaction->gateway_transaction_id);
-        $normalized = $statusResult['normalized'] ?? 'pending';
+        $payload = $this->lifecycle->clientStatus($transaction);
+        $payload['redirect_url'] = $this->getRedirectUrl($transaction);
 
-        if ($normalized === 'success') {
-            $transaction->update([
-                'status' => 'SUCCESS',
-                'gateway_response' => array_merge($transaction->gateway_response ?? [], ['status_check' => $statusResult]),
-                'raw_response' => $statusResult['raw'] ?? $statusResult,
-            ]);
-            PaymentApprovalService::grantAccess($transaction);
+        return response()->json($payload);
+    }
 
-            return response()->json(['status' => 'success', 'redirect_url' => $redirectUrl]);
-        }
-
-        if ($normalized === 'failed') {
-            $transaction->update([
-                'status' => 'FAILED',
-                'gateway_response' => array_merge($transaction->gateway_response ?? [], ['status_check' => $statusResult]),
-                'raw_response' => $statusResult['raw'] ?? $statusResult,
-                'failure_reason' => $statusResult['error'] ?? $statusResult['raw']['statusMessage'] ?? null,
-            ]);
-
-            return response()->json([
-                'status' => 'failed',
-                'message' => $statusResult['error'] ?? $statusResult['raw']['statusMessage'] ?? 'Payment failed',
-            ]);
-        }
-
+    /**
+     * Lightweight endpoint health check. ioTec callbacks must use POST; this GET
+     * response prevents an operator/browser check from being rendered as a framework
+     * 405 error without weakening webhook authentication or processing.
+     */
+    public function webhookInfo()
+    {
         return response()->json([
-            'status' => 'pending',
-            'message' => 'Waiting for confirmation',
+            'status' => 'ok',
+            'webhook' => 'iotec',
+            'accepted_method' => 'POST',
+            'message' => 'Webhook endpoint is active. Send authenticated provider callbacks with POST.',
         ]);
     }
 
@@ -370,89 +425,216 @@ class IoTeCController extends Controller
      * Called server-to-server by ioTec when a transaction changes status.
      * This endpoint:
      * - Locates the corresponding `payment_transactions` row
-     * - Updates its status to `SUCCESS` or `FAILED`
-     * - Grants access on success via `PaymentApprovalService::grantAccess()`
+     * - Persists the callback and provider state
+     * - Queues authoritative provider verification before success fulfillment
+     * - Handles definitive provider failures without touching payout records
      *
      * You normally do **not** call this from the frontend.
      */
-    public function webhook(Request $request, WithdrawalService $withdrawals)
+    public function webhook(Request $request)
     {
-        $configuredToken = (string) config('services.iotec.webhook_token', '');
-        $providedToken = (string) ($request->header('X-Webhook-Token') ?: $request->bearerToken());
-        if ($configuredToken === '' || ! hash_equals($configuredToken, $providedToken)) {
+        if (! $this->hasValidWebhookToken($request)) {
             return response()->json(['error' => 'Invalid webhook credentials'], 401);
         }
 
-        $payload = $request->all();
-        $requestId = $payload['id'] ?? null;
-        $externalId = $payload['externalId'] ?? null;
-        $status = $payload['status'] ?? null;
+        $payload = $this->decodeWebhookPayload($request);
+        if ($payload === null) {
+            return response()->json(['error' => 'Invalid JSON payload'], 400);
+        }
+        $requestId = $this->callbackString($payload['id'] ?? null);
+        $externalId = $this->callbackString($payload['externalId'] ?? null);
+        $status = $this->callbackString($payload['status'] ?? null);
 
-        if (! $requestId && ! $externalId) {
+        if ((! $requestId && ! $externalId) || ! $status) {
             return response()->json(['error' => 'Invalid payload'], 400);
         }
 
-        $transaction = null;
-        if ($requestId) {
-            $transaction = PaymentTransaction::where('gateway_transaction_id', $requestId)->first();
-        }
-        if (! $transaction && $externalId) {
-            $transaction = PaymentTransaction::where('transaction_ref', $externalId)->first();
+        [$transaction, $matchingError] = $this->findCollectionTransaction($requestId, $externalId);
+        if ($matchingError) {
+            Log::warning('iotec.collection_callback.identifier_mismatch', [
+                'provider_reference' => $requestId,
+                'external_reference' => $externalId,
+                'payload_hash' => hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR)),
+            ]);
+
+            return response()->json(['error' => 'Callback identifiers do not match'], 409);
         }
         if (! $transaction) {
-            $withdrawal = null;
-            if ($requestId) {
-                $withdrawal = $withdrawals->applyProviderStatus((string) $requestId, (string) $status, $payload);
-            }
-            if (! $withdrawal && $externalId) {
-                $withdrawalRequest = \App\Models\CreatorWithdrawalRequest::where('reference', $externalId)->first();
-                if ($withdrawalRequest?->gateway_reference) {
-                    $withdrawal = $withdrawals->applyProviderStatus(
-                        $withdrawalRequest->gateway_reference,
-                        (string) $status,
-                        $payload
-                    );
-                }
-            }
-
-            return $withdrawal
-                ? response()->json(['status' => 'ok'])
-                : response()->json(['error' => 'Transaction not found'], 404);
-        }
-
-        if ($transaction->status === 'SUCCESS') {
-            if (! $transaction->access_granted_at) {
-                PaymentApprovalService::grantAccess($transaction);
-            }
-
-            return response()->json(['status' => 'ok', 'message' => 'Already processed']);
-        }
-
-        if (strtolower((string) $status) === 'success') {
-            if (strtolower((string) $transaction->paymentGateway?->slug) !== 'iotec' || ! $transaction->gateway_transaction_id) {
-                return response()->json(['error' => 'Provider transaction mismatch'], 422);
-            }
-            $verified = (new IoTeCService($transaction->paymentGateway))->getStatus($transaction->gateway_transaction_id);
-            if (($verified['normalized'] ?? null) !== 'success') {
-                return response()->json(['error' => 'Provider has not verified this payment'], 422);
-            }
-            $transaction->update([
-                'status' => 'SUCCESS',
-                'gateway_response' => array_merge($transaction->gateway_response ?? [], ['webhook' => $payload]),
-                'raw_callback' => $payload,
-                'raw_response' => $verified['raw'] ?? $verified,
+            Log::warning('iotec.collection_callback.unmatched', [
+                'provider_reference' => $requestId,
+                'external_reference' => $externalId,
+                'provider_status' => $status,
+                'payload_hash' => hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR)),
             ]);
-            PaymentApprovalService::grantAccess($transaction);
-        } elseif (in_array(strtolower((string) $status), ['failed', 'cancelled', 'rejected'], true)) {
-            $transaction->update([
-                'status' => 'FAILED',
-                'gateway_response' => array_merge($transaction->gateway_response ?? [], ['webhook' => $payload]),
-                'raw_callback' => $payload,
-                'failure_reason' => $payload['reason'] ?? $payload['statusMessage'] ?? 'Payment failed',
-            ]);
+
+            // The payload was authenticated and accepted. A 202 avoids an endless
+            // provider retry loop while preserving enough identifiers for investigation.
+            return response()->json(['status' => 'accepted', 'matched' => false], 202);
         }
 
-        return response()->json(['status' => 'ok']);
+        $normalized = match (strtolower((string) $status)) {
+            // This endpoint has already authenticated the provider and matched
+            // its references. The lifecycle validates amount/currency and grants
+            // access idempotently without depending on a queue worker.
+            'success' => 'success',
+            'failed', 'cancelled', 'rejected', 'rolledback' => 'failed',
+            'senttovendor' => 'processing',
+            'pending', 'awaitingapproval', 'scheduled' => 'pending',
+            default => 'unknown',
+        };
+        $updated = $this->lifecycle->recordProviderResponse($transaction, [
+            'normalized' => $normalized,
+            'status' => $status,
+            'raw' => $payload,
+        ], 'callback', false, true);
+        if ($updated->status === 'PENDING') {
+            ReconcilePaymentTransaction::dispatch($updated->id);
+        }
+
+        return response()->json(['status' => 'accepted', 'matched' => true]);
+    }
+
+    public function disbursementWebhookInfo()
+    {
+        return response()->json([
+            'status' => 'ok',
+            'webhook' => 'iotec-disbursement',
+            'accepted_method' => 'POST',
+            'message' => 'Disbursement webhook is active. Send authenticated provider callbacks with POST.',
+        ]);
+    }
+
+    /**
+     * ioTec outgoing-payment callback. This route is intentionally separate from
+     * Collection so payout events can never invoke customer entitlement logic.
+     */
+    public function disbursementWebhook(Request $request, WithdrawalService $withdrawals)
+    {
+        if (! $this->hasValidWebhookToken($request)) {
+            return response()->json(['error' => 'Invalid webhook credentials'], 401);
+        }
+
+        $payload = $this->decodeWebhookPayload($request);
+        if ($payload === null) {
+            return response()->json(['error' => 'Invalid JSON payload'], 400);
+        }
+        $requestId = $this->callbackString($payload['id'] ?? null);
+        $externalId = $this->callbackString($payload['externalId'] ?? null);
+        $status = $this->callbackString($payload['status'] ?? null);
+        if ((! $requestId && ! $externalId) || ! $status) {
+            return response()->json(['error' => 'Invalid payload'], 400);
+        }
+
+        $byProvider = $requestId
+            ? CreatorWithdrawalRequest::where('gateway_reference', $requestId)->first()
+            : null;
+        $byExternal = $externalId
+            ? CreatorWithdrawalRequest::where(function ($query) use ($externalId): void {
+                $query->where('external_id', $externalId)
+                    ->orWhere('reference', $externalId);
+            })->first()
+            : null;
+        if ($byProvider && $byExternal && $byProvider->id !== $byExternal->id) {
+            Log::warning('iotec.disbursement_callback.identifier_mismatch', [
+                'provider_reference' => $requestId,
+                'external_reference' => $externalId,
+                'payload_hash' => hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR)),
+            ]);
+
+            return response()->json(['error' => 'Callback identifiers do not match'], 409);
+        }
+
+        $withdrawal = $byProvider ?: $byExternal;
+        if (! $withdrawal) {
+            Log::warning('iotec.disbursement_callback.unmatched', [
+                'provider_reference' => $requestId,
+                'external_reference' => $externalId,
+                'provider_status' => $status,
+                'payload_hash' => hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR)),
+            ]);
+
+            return response()->json(['status' => 'accepted', 'matched' => false], 202);
+        }
+        if ($withdrawal->gateway_used !== 'iotec'
+            || ($requestId && $withdrawal->gateway_reference && ! hash_equals($withdrawal->gateway_reference, $requestId))
+            || ($externalId && ! in_array($externalId, array_filter([$withdrawal->external_id, $withdrawal->reference]), true))) {
+            return response()->json(['error' => 'Callback identifiers do not match'], 409);
+        }
+
+        if (! $withdrawal->gateway_reference && $requestId) {
+            $withdrawal->update(['gateway_reference' => $requestId]);
+        }
+        $providerReference = (string) ($withdrawal->gateway_reference ?: $requestId);
+        $withdrawal->payoutAttempts()->create([
+            'gateway' => 'iotec',
+            'gateway_request' => ['callback_for' => $providerReference],
+            'gateway_response' => $payload,
+            'status' => 'callback',
+            'external_id' => $requestId,
+            'attempted_at' => now(),
+            'notes' => 'Authenticated ioTec disbursement callback.',
+        ]);
+        $updated = $withdrawals->applyProviderStatus($providerReference, $status, $payload);
+
+        return response()->json(['status' => 'accepted', 'matched' => $updated !== null]);
+    }
+
+    private function hasValidWebhookToken(Request $request): bool
+    {
+        $configuredToken = (string) config('services.iotec.webhook_token', '');
+        $providedToken = $request->header('X-NaraBox-IOTec-Token');
+
+        return $configuredToken !== ''
+            && is_string($providedToken)
+            && $providedToken !== ''
+            && hash_equals($configuredToken, $providedToken);
+    }
+
+    private function decodeWebhookPayload(Request $request): ?array
+    {
+        try {
+            $payload = json_decode($request->getContent(), true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+
+        return is_array($payload) ? $payload : null;
+    }
+
+    private function callbackString(mixed $value): ?string
+    {
+        return is_string($value) || is_int($value)
+            ? (($value = trim((string) $value)) !== '' ? mb_substr($value, 0, 255) : null)
+            : null;
+    }
+
+    /** @return array{0: ?PaymentTransaction, 1: ?string} */
+    private function findCollectionTransaction(?string $requestId, ?string $externalId): array
+    {
+        $byProvider = $requestId
+            ? PaymentTransaction::with('paymentGateway')->where('gateway_transaction_id', $requestId)->first()
+            : null;
+        $byExternal = $externalId
+            ? PaymentTransaction::with('paymentGateway')->where(function ($query) use ($externalId): void {
+                $query->where('transaction_ref', $externalId)
+                    ->orWhere('external_reference', $externalId);
+            })->first()
+            : null;
+
+        if ($byProvider && $byExternal && $byProvider->id !== $byExternal->id) {
+            return [null, 'identifier_mismatch'];
+        }
+        $transaction = $byProvider ?: $byExternal;
+        if (! $transaction) {
+            return [null, null];
+        }
+        if (strtolower((string) $transaction->paymentGateway?->slug) !== 'iotec'
+            || ($requestId && $transaction->gateway_transaction_id && ! hash_equals($transaction->gateway_transaction_id, $requestId))
+            || ($externalId && ! in_array($externalId, [$transaction->transaction_ref, $transaction->external_reference], true))) {
+            return [null, 'identifier_mismatch'];
+        }
+
+        return [$transaction, null];
     }
 
     private function getRedirectUrl(PaymentTransaction $transaction): string

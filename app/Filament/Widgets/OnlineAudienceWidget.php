@@ -2,12 +2,15 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Services\PresenceService;
 use Filament\Widgets\StatsOverviewWidget;
 use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class OnlineAudienceWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 1;
 
     protected static ?string $pollingInterval = '30s';

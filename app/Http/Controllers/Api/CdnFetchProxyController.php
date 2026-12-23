@@ -57,41 +57,7 @@ class CdnFetchProxyController extends Controller
 
     private function isAllowedRemoteUrl(string $url): bool
     {
-        $parts = parse_url($url);
-        if (! is_array($parts)) {
-            return false;
-        }
-
-        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
-        if (! in_array($scheme, ['http', 'https'], true)) {
-            return false;
-        }
-
-        $host = strtolower((string) ($parts['host'] ?? ''));
-        if ($host === '' || in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
-            return false;
-        }
-
-        if (filter_var($host, FILTER_VALIDATE_IP)) {
-            return ! $this->isPrivateOrReservedIp($host);
-        }
-
-        $resolved = gethostbynamel($host);
-        if (! is_array($resolved) || $resolved === []) {
-            return false;
-        }
-
-        foreach ($resolved as $ip) {
-            if ($this->isPrivateOrReservedIp($ip)) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private function isPrivateOrReservedIp(string $ip): bool
-    {
-        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+        // One shared fetch policy for operator-supplied media URLs.
+        return \App\Support\Media\PublicHttpUrl::isAllowed($url);
     }
 }

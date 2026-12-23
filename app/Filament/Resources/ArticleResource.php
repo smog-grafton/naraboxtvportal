@@ -153,7 +153,7 @@ class ArticleResource extends Resource
 
                 Forms\Components\Section::make('Media and SEO')
                     ->schema([
-                        Forms\Components\FileUpload::make('image')
+                        \App\Filament\Forms\PublicMediaUpload::make('image')
                             ->label('Featured Image')
                             ->image()
                             ->directory('articles')
@@ -263,7 +263,7 @@ class ArticleResource extends Resource
                                     ->label('Author Title/Role')
                                     ->maxLength(255)
                                     ->visible(fn (Forms\Get $get) => $get('type') === 'quote'),
-                                Forms\Components\FileUpload::make('image_file')
+                                \App\Filament\Forms\PublicMediaUpload::make('image_file')
                                     ->label('Image Upload')
                                     ->image()
                                     ->directory('articles/blocks')
@@ -370,7 +370,7 @@ class ArticleResource extends Resource
     {
         return $table
             ->columns([
-                Tables\Columns\ImageColumn::make('image')
+                \App\Filament\Forms\PublicMediaColumn::make('image')
                     ->label('Image')
                     ->size(50),
                 Tables\Columns\TextColumn::make('post_type')

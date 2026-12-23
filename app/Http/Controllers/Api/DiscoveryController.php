@@ -6,8 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Models\Movie;
 use App\Models\TVShow;
 use Illuminate\Http\Request;
-use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
 
 class DiscoveryController extends Controller
 {
@@ -21,7 +19,7 @@ class DiscoveryController extends Controller
             return $path;
         }
 
-        return asset('storage/' . ltrim($path, '/'));
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 
     private function formatReleaseYearItem(object $item): array
@@ -40,6 +38,7 @@ class DiscoveryController extends Controller
             ->whereNotNull('release_date')
             ->where('is_active', true)
             ->publiclyVisible()
+            ->visibleOnCurrentPlatform()
             ->selectRaw('YEAR(release_date) as year')
             ->pluck('year');
 
@@ -47,6 +46,7 @@ class DiscoveryController extends Controller
             ->whereNotNull('release_date')
             ->where('is_active', true)
             ->publiclyVisible()
+            ->visibleOnCurrentPlatform()
             ->selectRaw('YEAR(release_date) as year')
             ->pluck('year');
 
@@ -70,6 +70,7 @@ class DiscoveryController extends Controller
             ->whereYear('release_date', $validated['year'])
             ->where('is_active', true)
             ->publiclyVisible()
+            ->visibleOnCurrentPlatform()
             ->orderByDesc('release_date')
             ->get(['id', 'title', 'thumbnail', 'backdrop', 'release_date'])
             ->map(fn ($item) => $this->formatReleaseYearItem($item));
@@ -78,6 +79,7 @@ class DiscoveryController extends Controller
             ->whereYear('release_date', $validated['year'])
             ->where('is_active', true)
             ->publiclyVisible()
+            ->visibleOnCurrentPlatform()
             ->orderByDesc('release_date')
             ->get(['id', 'title', 'thumbnail', 'backdrop', 'release_date'])
             ->map(fn ($item) => $this->formatReleaseYearItem($item));
@@ -99,6 +101,7 @@ class DiscoveryController extends Controller
                     ->where('is_active', true)
                     ->whereNotNull('release_date')
                     ->publiclyVisible()
+                    ->visibleOnCurrentPlatform()
                     ->orderByDesc('release_date')
                     ->limit(20)
                     ->get(['id', 'title', 'thumbnail', 'backdrop', 'release_date'])
@@ -107,6 +110,7 @@ class DiscoveryController extends Controller
                     ->where('is_active', true)
                     ->whereNotNull('release_date')
                     ->publiclyVisible()
+                    ->visibleOnCurrentPlatform()
                     ->orderByDesc('release_date')
                     ->limit(20)
                     ->get(['id', 'title', 'thumbnail', 'backdrop', 'release_date'])

@@ -4,13 +4,12 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\PaymentResource\Pages;
 use App\Models\Payment;
-use App\Services\EmailService;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Resources\Resource;
 use Filament\Tables;
-use Filament\Tables\Table;
 use Filament\Tables\Actions\Action;
+use Filament\Tables\Table;
 use Illuminate\Support\Facades\Storage;
 
 class PaymentResource extends Resource
@@ -18,10 +17,15 @@ class PaymentResource extends Resource
     protected static ?string $model = Payment::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-document-check';
+
     protected static ?string $navigationLabel = 'Manual Payments';
+
     protected static ?string $modelLabel = 'Payment';
+
     protected static ?string $pluralModelLabel = 'Manual Payments';
+
     protected static ?string $navigationGroup = 'Payment Management';
+
     protected static ?int $navigationSort = 4;
 
     public static function form(Form $form): Form
@@ -43,6 +47,7 @@ class PaymentResource extends Resource
                     ->disabled(),
                 Forms\Components\FileUpload::make('proof_path')
                     ->label('Proof of Payment')
+                    ->disk('private')
                     ->image()
                     ->directory('payment-proofs')
                     ->acceptedFileTypes(['image/*', 'application/pdf'])

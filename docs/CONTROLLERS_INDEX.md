@@ -19,7 +19,7 @@ Every API controller in the NaraBox TV Portal, with route prefix **/api/v1/** an
 | **LiveStreamController** | GET /live-streams, /live-streams/{id} | List live streams, single stream. |
 | **ActorController** | GET /actors, /actors/trending, /actors/{id} | List actors, trending, single actor with movies. |
 | **PlayerController** | GET /player/{id}?media_type=&episode= | Playback manifest (video URLs, HLS, subtitles, download sources). Optional auth. |
-| **DownloadController** | GET /downloads/{id} | Download file; access control (free or purchase/rental/subscription). Optional auth or ?access_token=. |
+| **DownloadController** | POST /downloads/{id}/authorize; GET /downloads/{id} | Authorize a provider-delivered download; legacy GET redirects an authenticated/Laravel-signed request and never proxies remote file bytes. |
 | **AccessController** | POST /access/check | Check if user can play content (has_access, access_type, reason, prices). Optional auth. |
 | **ViewController** | POST /views/track | Track play view (media_id, media_type). |
 | **SubscriptionController** | GET /subscription-plans, /subscription-plans/{id} | List and get subscription plans. |

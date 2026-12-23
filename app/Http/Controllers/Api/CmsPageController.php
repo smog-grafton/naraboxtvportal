@@ -11,9 +11,15 @@ class CmsPageController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $query = CmsPage::query()->published()->orderBy('sort_order')->orderBy('title');
+        $query = CmsPage::query()->published();
+        if ($request->boolean('footer')) {
+            $query->shownInFooter();
+        }
 
-        $data = $query->get(['slug', 'title', 'updated_at']);
+        $data = $query
+            ->orderBy('sort_order')
+            ->orderBy('title')
+            ->get(['slug', 'title', 'footer_label', 'show_in_footer', 'updated_at']);
 
         return response()->json([
             'data' => $data,

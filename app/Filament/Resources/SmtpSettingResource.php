@@ -15,8 +15,11 @@ class SmtpSettingResource extends Resource
     protected static ?string $model = SmtpSetting::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-server';
+
     protected static ?string $navigationGroup = 'Settings';
+
     protected static ?string $navigationLabel = 'SMTP Settings';
+
     protected static ?int $navigationSort = 1;
 
     public static function form(Form $form): Form
@@ -53,6 +56,10 @@ class SmtpSettingResource extends Resource
                                             ])
                                             ->default('ssl')
                                             ->required(),
+                                        Forms\Components\Toggle::make('smtp_verify_peer')
+                                            ->label('Verify SMTP TLS Certificate')
+                                            ->helperText('Verify the SMTP server certificate against a trusted certificate authority. Keep enabled for normal production SMTP providers. Disable only for a trusted self-hosted SMTP server with a self-signed certificate.')
+                                            ->default(true),
                                     ]),
                                 Forms\Components\Section::make('Authentication')
                                     ->schema([

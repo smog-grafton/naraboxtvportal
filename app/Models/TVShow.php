@@ -9,16 +9,19 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Support\Str;
 
 class TVShow extends Model
 {
-    use HasFactory;
     use FilterableByCountry;
+    use HasFactory;
 
     protected $table = 'tv_shows';
 
     protected $fillable = [
+        'logo',
+        'preview_url',
         'title',
         'slug',
         'description',
@@ -58,6 +61,10 @@ class TVShow extends Model
         'networks',
         'production_companies',
         'production_countries',
+        'metadata_source',
+        'origin_country_code',
+        'production_country_codes',
+        'ios_eligibility',
         // Creator ownership
         'media_library_id',
         'cdn_asset_id',
@@ -106,12 +113,14 @@ class TVShow extends Model
             'networks' => 'array',
             'production_companies' => 'array',
             'production_countries' => 'array',
+            'production_country_codes' => 'array',
             'submitted_for_review_at' => 'datetime',
             'approved_at' => 'datetime',
             'published_at' => 'datetime',
             'scheduled_for' => 'datetime',
             'tags' => 'array',
             'ownership_declaration_accepted_at' => 'datetime',
+            'source_defaults' => 'array',
         ];
     }
 
@@ -125,20 +134,74 @@ class TVShow extends Model
         return $query->whereIn('content_status', ['published']);
     }
 
+    public function scopeVisibleOnCurrentPlatform(\Illuminate\Database\Eloquent\Builder $query): \Illuminate\Database\Eloquent\Builder
+    {
+        return app(\App\Services\CatalogVisibilityService::class)->apply($query);
+    }
+
     protected static function boot()
     {
         parent::boot();
-        
+
         static::creating(function ($tvShow) {
             if (empty($tvShow->slug)) {
-                $tvShow->slug = Str::slug($tvShow->title);
+                $tvShow->slug = static::uniqueSlugFor((string) $tvShow->title, $tvShow->vj_id ? (int) $tvShow->vj_id : null);
             }
         });
+    }
+
+    /**
+     * The first translation keeps the plain title slug (the historical
+     * behaviour). Another VJ's translation of the same show gets the VJ slug
+     * appended, then a numeric suffix if that is still taken, so two
+     * translations can never collide on the unique slug index.
+     */
+    public static function uniqueSlugFor(string $title, ?int $vjId, ?int $ignoreId = null): string
+    {
+        $base = Str::slug($title) ?: 'tv-show';
+        $taken = fn (string $slug): bool => static::query()
+            ->where('slug', $slug)
+            ->when($ignoreId, fn ($query) => $query->whereKeyNot($ignoreId))
+            ->exists();
+
+        if (! $taken($base)) {
+            return $base;
+        }
+
+        if ($vjId) {
+            $vjSlug = VJ::query()->whereKey($vjId)->value('slug');
+            $base .= '-'.($vjSlug ?: 'vj-'.$vjId);
+            if (! $taken($base)) {
+                return $base;
+            }
+        }
+
+        $n = 1;
+        while ($taken($base.'-'.$n)) {
+            $n++;
+        }
+
+        return $base.'-'.$n;
     }
 
     public function category(): BelongsTo
     {
         return $this->belongsTo(Category::class);
+    }
+
+    public function originCountry(): BelongsTo
+    {
+        return $this->belongsTo(Country::class, 'origin_country_code', 'code');
+    }
+
+    public function productionCompanies(): MorphToMany
+    {
+        return $this->morphToMany(ProductionCompany::class, 'content', 'production_companyables')->withTimestamps();
+    }
+
+    public function catalogCollections(): MorphToMany
+    {
+        return $this->morphToMany(CatalogCollection::class, 'collectable', 'catalog_collectionables')->withTimestamps();
     }
 
     /** Multiple categories (e.g. Drama + VJ Translated) */
@@ -150,6 +213,16 @@ class TVShow extends Model
     public function vj(): BelongsTo
     {
         return $this->belongsTo(VJ::class);
+    }
+
+    public function contentTemplate(): BelongsTo
+    {
+        return $this->belongsTo(ContentTemplate::class);
+    }
+
+    public function enrichment(): \Illuminate\Database\Eloquent\Relations\MorphOne
+    {
+        return $this->morphOne(ContentEnrichment::class, 'enrichable');
     }
 
     public function mediaLibrary(): BelongsTo
@@ -226,7 +299,7 @@ class TVShow extends Model
 
     public function heroSlide()
     {
-        return $this->hasOne(HeroSlide::class, 'media_id')->where('sourceable_type', TVShow::class);
+        return $this->hasOne(HeroSlide::class, 'tv_show_id');
     }
 
     public function trailers(): MorphMany

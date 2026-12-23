@@ -30,9 +30,10 @@ class ViewController extends Controller
         $movie = Movie::where('id', $mediaId)
             ->where('media_type', $mediaType === 'TV_SHOW' ? 'SERIES' : 'MOVIE')
             ->where('is_active', true)
+            ->visibleOnCurrentPlatform()
             ->first();
 
-        if (!$movie) {
+        if (! $movie) {
             return response()->json(['error' => 'Media not found'], 404);
         }
 

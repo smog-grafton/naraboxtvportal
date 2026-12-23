@@ -66,10 +66,20 @@ class CmsPageResource extends Resource
                         Forms\Components\Toggle::make('is_published')
                             ->default(true)
                             ->label('Published'),
+                        Forms\Components\Toggle::make('show_in_footer')
+                            ->default(false)
+                            ->live()
+                            ->label('Show in website footer')
+                            ->helperText('Only published pages marked here are shown in the public website footer.'),
+                        Forms\Components\TextInput::make('footer_label')
+                            ->maxLength(80)
+                            ->visible(fn (Forms\Get $get): bool => (bool) $get('show_in_footer'))
+                            ->required(fn (Forms\Get $get): bool => (bool) $get('show_in_footer'))
+                            ->helperText('Short public label, e.g. “iOS Privacy”. The full page title remains unchanged.'),
                         Forms\Components\TextInput::make('sort_order')
                             ->numeric()
                             ->default(0)
-                            ->label('Sort order (footer / lists)'),
+                            ->label('Footer order'),
                     ])->columns(2),
             ]);
     }
@@ -86,6 +96,12 @@ class CmsPageResource extends Resource
                     ->copyable(),
                 Tables\Columns\IconColumn::make('is_published')
                     ->boolean(),
+                Tables\Columns\IconColumn::make('show_in_footer')
+                    ->label('Footer')
+                    ->boolean(),
+                Tables\Columns\TextColumn::make('footer_label')
+                    ->label('Footer label')
+                    ->toggleable(),
                 Tables\Columns\TextColumn::make('sort_order')
                     ->numeric()
                     ->sortable(),

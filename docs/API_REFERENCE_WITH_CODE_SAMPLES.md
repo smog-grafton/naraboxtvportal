@@ -403,7 +403,7 @@ const res = await fetch(url, {
 });
 const data = await res.json();
 // data.videoUrl, data.videoSources[], data.subtitles[], data.playback (type, url, hls_master_url, sources, qualities)
-// data.downloadSources[] (when allowed): url is GET /api/v1/downloads/{id}
+// data.downloadSources[] (when allowed): first POST /api/v1/downloads/{id}/authorize
 // On 403: data.reason, data.can_rent, data.can_buy, data.rent_price, data.buy_price
 ```
 
@@ -413,24 +413,39 @@ const data = await res.json();
 
 ## Downloads
 
-### Download file (with access control)
+### Authorize a download (with access control)
 
-Use the download source `id` from the player response `downloadSources[].id`. Optional: pass token in header or as query `?access_token=YOUR_TOKEN`.
+Use the download source `id` from the player response `downloadSources[].id`.
+POST with the Bearer token when the title is paid; free titles may be authorized
+without one. The response preserves `label`, `format`, and `file_size`, and its
+`download_url` is a short-lived object-storage URL. The provider handles the
+actual transfer, Range requests, and resume—not the Laravel API worker.
 
 ```bash
-curl -X GET "https://portal.naraboxtv.com/api/v1/downloads/1" \
+download_url="$(curl -fsS -X POST "https://portal.naraboxtv.com/api/v1/downloads/1/authorize" \
   -H "Authorization: Bearer YOUR_TOKEN" \
-  -L -o movie.mp4
+  -H 'Accept: application/json' | jq -r '.download_url')"
+curl -fL --continue-at - -OJ "$download_url"
 ```
 
 ```javascript
 const downloadSourceId = 1;
-const url = `https://portal.naraboxtv.com/api/v1/downloads/${downloadSourceId}`;
-const res = await fetch(url, {
+const authorization = await fetch(
+  `https://portal.naraboxtv.com/api/v1/downloads/${downloadSourceId}/authorize`,
+  {
+    method: 'POST',
   headers: token ? { 'Authorization': `Bearer ${token}` } : {},
-});
-// res.ok: stream or blob; else JSON error (401/403/404)
+  },
+);
+const details = await authorization.json();
+if (!authorization.ok) throw new Error(details.message);
+window.location.assign(details.download_url);
 ```
+
+`GET /api/v1/downloads/{id}` remains a compatibility endpoint for an
+authenticated request or an existing Laravel-signed URL. It redirects to a
+fresh provider URL (or uses configured Nginx internal delivery for an old local
+file); it never streams a remote movie through PHP.
 
 ---
 

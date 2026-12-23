@@ -409,6 +409,14 @@ class MovieSeeder extends Seeder
         $vjName = $data['vj'] ?? null;
         unset($data['vj']);
 
+        // `access_type` was removed in favour of independent entitlement flags.
+        // Keep the fixture data readable while converting its legacy values to
+        // the current movies table schema before persisting it.
+        $accessType = $data['access_type'] ?? 'FREE';
+        unset($data['access_type']);
+        $data['is_free'] = $accessType === 'FREE';
+        $data['is_premium'] = $accessType === 'PREMIUM';
+
         $categoryName = $data['category'];
         unset($data['category']); // Remove category name, we'll use category_id
         $category = $categories[$categoryName] ?? $categories->first();

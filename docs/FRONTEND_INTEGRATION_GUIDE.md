@@ -51,7 +51,7 @@ This guide walks through building the main frontend experiences using the NaraBo
 **Goal:** Play video with quality and subtitles; optional resume and download.
 
 - **GET /api/v1/player/{id}?media_type=MOVIE** (movie) or **GET /api/v1/player/{id}?media_type=TV_SHOW&episode={episode_id}** (TV). Optional: `Authorization: Bearer <token>` for premium/rent/buy.
-- On **200:** Use `playback.url` or `videoUrl` for the primary stream; `playback.type` to choose HLS vs MP4 player; `videoSources` or `playback.sources` for quality menu; `subtitles` for captions; `downloadSources` and **GET /api/v1/downloads/{id}** for download button when allowed.
+- On **200:** Use `playback.url` or `videoUrl` for the primary stream; `playback.type` to choose HLS vs MP4 player; `videoSources` or `playback.sources` for quality menu; `subtitles` for captions; for a download button, call **POST /api/v1/downloads/{id}/authorize** and hand the returned temporary `download_url` to the browser/native download manager.
 - On **403:** Show the error message and paywall (reason, can_rent, can_buy, etc.).
 - **POST /api/v1/watch-history** (auth) — On pause or exit, send `media_id`, `episode_id` (for TV), `progress_seconds`, `total_seconds` for resume.
 - **GET /api/v1/watch-history** (auth) — To show “Continue watching” and pre-fill progress.

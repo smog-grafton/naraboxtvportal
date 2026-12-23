@@ -3,6 +3,7 @@
 namespace App\Mail;
 
 use App\Models\EmailTemplate;
+use App\Services\FrontendUrlService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
@@ -14,6 +15,7 @@ class PasswordResetMail extends Mailable
     use Queueable, SerializesModels;
 
     public string $token;
+
     public string $email;
 
     /**
@@ -31,13 +33,18 @@ class PasswordResetMail extends Mailable
     public function envelope(): Envelope
     {
         $template = EmailTemplate::getByName('password_reset');
-        
+        $resetUrl = app(FrontendUrlService::class)->url('/reset-password', [
+            'token' => $this->token,
+            'email' => $this->email,
+        ]);
+
         if ($template) {
             $rendered = $template->render([
                 'email' => $this->email,
                 'token' => $this->token,
-                'reset_url' => config('app.frontend_url') . '/reset-password?token=' . $this->token . '&email=' . urlencode($this->email),
+                'reset_url' => $resetUrl,
             ]);
+
             return new Envelope(subject: $rendered['subject']);
         }
 
@@ -52,18 +59,22 @@ class PasswordResetMail extends Mailable
     public function content(): Content
     {
         $template = EmailTemplate::getByName('password_reset');
-        
+        $resetUrl = app(FrontendUrlService::class)->url('/reset-password', [
+            'token' => $this->token,
+            'email' => $this->email,
+        ]);
+
         if ($template) {
             $rendered = $template->render([
                 'email' => $this->email,
                 'token' => $this->token,
-                'reset_url' => config('app.frontend_url') . '/reset-password?token=' . $this->token . '&email=' . urlencode($this->email),
+                'reset_url' => $resetUrl,
             ]);
+
             return new Content(htmlString: $rendered['body']);
         }
 
         // Fallback template
-        $resetUrl = (config('app.frontend_url') ?? 'http://localhost:3000') . '/reset-password?token=' . $this->token . '&email=' . urlencode($this->email);
         $body = view('emails.password-reset', [
             'email' => $this->email,
             'token' => $this->token,

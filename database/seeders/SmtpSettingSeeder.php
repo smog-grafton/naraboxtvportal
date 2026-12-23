@@ -21,6 +21,7 @@ class SmtpSettingSeeder extends Seeder
                 'username' => 'fellowship@eavisualarts.org',
                 'password' => '9898@Morgan21@9898',
                 'encryption' => 'ssl',
+                'smtp_verify_peer' => true,
                 'from_address' => 'fellowship@eavisualarts.org',
                 'from_name' => 'NaraBox',
                 'is_active' => true,

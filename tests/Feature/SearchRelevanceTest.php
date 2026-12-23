@@ -100,4 +100,65 @@ class SearchRelevanceTest extends TestCase
             ->assertJsonPath('data.archives.0.id', (string) $show->id)
             ->assertJsonPath('data.archives.0.media_type', 'TV_SHOW');
     }
+
+    public function test_title_with_vj_suffix_is_ranked_as_the_exact_catalogue_movie(): void
+    {
+        $vj = VJ::factory()->create(['name' => 'VJ Mark']);
+        $expected = Movie::factory()->create([
+            'title' => 'The Man Who Knew Infinity',
+            'vj_id' => $vj->id,
+            'trending_score' => 0,
+        ]);
+
+        Movie::factory()->count(140)->create([
+            'description' => 'The popular man everyone knew.',
+            'trending_score' => 999_999,
+        ]);
+
+        $response = $this->getJson('/api/v1/search?q=The%20Man%20Who%20Knew%20Infinity%20-%20vj%20mark')
+            ->assertOk()
+            ->assertJsonPath('data.archives.0.id', (string) $expected->id)
+            ->assertJsonPath('data.archives.0.title', 'The Man Who Knew Infinity');
+
+        $this->assertArrayNotHasKey('_search_score', $response->json('data.archives.0'));
+    }
+
+    public function test_leading_article_variation_keeps_the_matching_title_first(): void
+    {
+        $expected = Movie::factory()->create([
+            'title' => 'Great Wall',
+            'trending_score' => 0,
+            'rating' => 1,
+        ]);
+        Movie::factory()->create([
+            'title' => 'Beyond the Great Wall',
+            'trending_score' => 999_999,
+            'rating' => 10,
+        ]);
+
+        $this->getJson('/api/v1/search?q=the%20great%20wall')
+            ->assertOk()
+            ->assertJsonPath('data.archives.0.id', (string) $expected->id)
+            ->assertJsonPath('data.archives.0.title', 'Great Wall');
+    }
+
+    public function test_catalogue_title_that_already_contains_vj_suffix_is_not_removed_from_results(): void
+    {
+        $vj = VJ::factory()->create(['name' => 'VJ Mark']);
+        $expected = Movie::factory()->create([
+            'title' => 'The Man Who Knew Infinity - VJ Mark',
+            'vj_id' => $vj->id,
+            'trending_score' => 0,
+        ]);
+        Movie::factory()->create([
+            'title' => 'The Man Who Sold the World',
+            'description' => 'Infinity is a mathematical concept.',
+            'trending_score' => 999_999,
+        ]);
+
+        $this->getJson('/api/v1/search?q=The%20Man%20Who%20Knew%20Infinity%20-%20vj%20mark')
+            ->assertOk()
+            ->assertJsonPath('data.archives.0.id', (string) $expected->id)
+            ->assertJsonPath('data.archives.0.title', 'The Man Who Knew Infinity - VJ Mark');
+    }
 }

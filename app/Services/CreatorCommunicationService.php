@@ -2,17 +2,19 @@
 
 namespace App\Services;
 
-use App\Mail\DynamicMail;
 use App\Models\CreatorNotificationDelivery;
 use App\Models\EmailTemplate;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 
 class CreatorCommunicationService
 {
-    public function __construct(private readonly UserNotificationService $notifications) {}
+    public function __construct(
+        private readonly UserNotificationService $notifications,
+        private readonly FrontendUrlService $frontendUrls,
+        private readonly CommunicationService $communications,
+    ) {}
 
     public function notify(
         User $user,
@@ -77,12 +79,17 @@ class CreatorCommunicationService
                 ->all();
             $absoluteActionUrl = preg_match('/^https?:\/\//i', $actionUrl)
                 ? $actionUrl
-                : rtrim((string) config('app.frontend_url'), '/').'/'.ltrim($actionUrl, '/');
-            Mail::to($user->email)->queue(new DynamicMail($templateName, array_merge([
-                'user_name' => e($user->name ?: 'Creator'),
-                'message' => e($message),
-                'action_url' => $absoluteActionUrl,
-            ], $safeData)));
+                : $this->frontendUrls->url('/'.ltrim($actionUrl, '/'));
+            $this->communications->queueTemplatedEmail(
+                to: $user->email,
+                templateName: $templateName,
+                data: array_merge([
+                    'user_name' => e($user->name ?: 'Creator'),
+                    'message' => e($message),
+                    'action_url' => $absoluteActionUrl,
+                ], $safeData),
+                userId: $user->id,
+            );
             $delivery->update(['email_status' => 'queued']);
         } catch (\Throwable $exception) {
             Log::warning('Creator lifecycle email could not be queued.', [

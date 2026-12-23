@@ -39,7 +39,7 @@ class ActorResource extends Resource
                             ->maxLength(255)
                             ->unique(ignoreRecord: true)
                             ->helperText('Auto-generated from name'),
-                        Forms\Components\FileUpload::make('image')
+                        \App\Filament\Forms\PublicMediaUpload::make('image')
                             ->label('Photo (Upload)')
                             ->image()
                             ->directory('actors')
@@ -65,7 +65,7 @@ class ActorResource extends Resource
     {
         return $table
             ->columns([
-                Tables\Columns\ImageColumn::make('image')
+                \App\Filament\Forms\PublicMediaColumn::make('image')
                     ->label('Photo')
                     ->size(50)
                     ->circular()

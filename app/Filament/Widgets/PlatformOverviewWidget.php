@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Filament\Resources\CommentResource;
 use App\Filament\Resources\MovieResource;
 use App\Filament\Resources\TVShowResource;
@@ -19,6 +20,8 @@ use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class PlatformOverviewWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 3;
 
     protected static ?string $pollingInterval = '60s';
@@ -39,7 +42,7 @@ class PlatformOverviewWidget extends StatsOverviewWidget
                 ->color('primary')
                 ->url(UserResource::getUrl('index')),
             Stat::make('Joined Today', number_format(User::whereDate('created_at', $today)->count()))
-                ->description('New users created on ' . $today->format('M j, Y'))
+                ->description('New users created on '.$today->format('M j, Y'))
                 ->descriptionIcon('heroicon-m-user-plus')
                 ->icon('heroicon-o-user-plus')
                 ->color('success')

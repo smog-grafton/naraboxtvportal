@@ -22,7 +22,7 @@ class MediaLibraryController extends Controller
 
         if ($request->boolean('featured')) {
             $query->where('is_featured', true)
-                  ->orderBy('featured_order');
+                ->orderBy('featured_order');
         } else {
             $query->orderBy('name');
         }
@@ -43,14 +43,16 @@ class MediaLibraryController extends Controller
     public function show($id)
     {
         $library = MediaLibrary::where('is_active', true)
-            ->with(['movies' => fn ($q) => $q->where('is_active', true)->with(['genres', 'category'])->limit(100)],
-                   ['tvShows' => fn ($q) => $q->where('is_active', true)->with(['genres', 'category'])->limit(100)])
+            ->with([
+                'movies' => fn ($q) => $q->where('is_active', true)->with(['genres', 'category'])->limit(100),
+                'tvShows' => fn ($q) => $q->where('is_active', true)->with(['genres', 'category'])->limit(100),
+            ])
             ->where(function ($q) use ($id) {
                 $q->where('id', $id)->orWhere('slug', $id);
             })
             ->first();
 
-        if (!$library) {
+        if (! $library) {
             return response()->json(['message' => 'Media library not found'], 404);
         }
 
@@ -92,8 +94,10 @@ class MediaLibraryController extends Controller
 
     private function assetUrl(?string $path): ?string
     {
-        if (empty($path)) return null;
-        if (str_starts_with($path, 'http')) return $path;
-        return asset('storage/' . $path);
+        if (empty($path)) {
+            return null;
+        }
+
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 }

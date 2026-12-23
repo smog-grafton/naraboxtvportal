@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Services\Storage\StorageTargetRegistry;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -9,7 +10,9 @@ use Illuminate\Support\Facades\Storage;
 class TmdbService
 {
     private const BASE_URL = 'https://api.themoviedb.org/3';
+
     private const API_KEY = '63591f9e68a2c53bbd5d838a868d9727';
+
     private const IMAGE_BASE_URL = 'https://image.tmdb.org/t/p';
 
     /**
@@ -18,8 +21,8 @@ class TmdbService
     public function search(string $query, string $type = 'multi'): array
     {
         try {
-            $endpoint = $type === 'multi' ? '/search/multi' : '/search/' . $type;
-            $response = Http::timeout(10)->get(self::BASE_URL . $endpoint, [
+            $endpoint = $type === 'multi' ? '/search/multi' : '/search/'.$type;
+            $response = Http::timeout(10)->get(self::BASE_URL.$endpoint, [
                 'api_key' => self::API_KEY,
                 'query' => $query,
                 'language' => 'en-US',
@@ -29,17 +32,20 @@ class TmdbService
                 $data = $response->json();
                 // Filter to only return movies or TV shows based on type
                 if ($type === 'multi' && isset($data['results'])) {
-                    $data['results'] = array_filter($data['results'], function($item) {
+                    $data['results'] = array_filter($data['results'], function ($item) {
                         return in_array($item['media_type'] ?? '', ['movie', 'tv']);
                     });
                 }
+
                 return $data;
             }
 
-            Log::warning('TMDB Search Failed: ' . $response->status());
+            Log::warning('TMDB Search Failed: '.$response->status());
+
             return ['results' => []];
         } catch (\Exception $e) {
-            Log::error('TMDB Search Error: ' . $e->getMessage());
+            Log::error('TMDB Search Error: '.$e->getMessage());
+
             return ['results' => []];
         }
     }
@@ -50,10 +56,11 @@ class TmdbService
     public function getMovieDetails(int $tmdbId): ?array
     {
         try {
-            $response = Http::get(self::BASE_URL . "/movie/{$tmdbId}", [
+            $response = Http::get(self::BASE_URL."/movie/{$tmdbId}", [
                 'api_key' => self::API_KEY,
                 'language' => 'en-US',
-                'append_to_response' => 'videos,credits,keywords,release_dates,external_ids,recommendations,similar',
+                'append_to_response' => 'videos,credits,keywords,release_dates,external_ids,recommendations,similar,images',
+                'include_image_language' => 'en,null',
             ]);
 
             if ($response->successful()) {
@@ -62,7 +69,8 @@ class TmdbService
 
             return null;
         } catch (\Exception $e) {
-            Log::error('TMDB Movie Details Error: ' . $e->getMessage());
+            Log::error('TMDB Movie Details Error: '.$e->getMessage());
+
             return null;
         }
     }
@@ -73,20 +81,23 @@ class TmdbService
     public function getTvShowDetails(int $tmdbId): ?array
     {
         try {
-            $response = Http::timeout(15)->get(self::BASE_URL . "/tv/{$tmdbId}", [
+            $response = Http::timeout(15)->get(self::BASE_URL."/tv/{$tmdbId}", [
                 'api_key' => self::API_KEY,
                 'language' => 'en-US',
-                'append_to_response' => 'videos,credits,keywords,external_ids,recommendations,similar,content_ratings',
+                'append_to_response' => 'videos,credits,keywords,external_ids,recommendations,similar,content_ratings,images',
+                'include_image_language' => 'en,null',
             ]);
 
             if ($response->successful()) {
                 return $response->json();
             }
 
-            Log::warning('TMDB TV Show Details Failed: ' . $response->status() . ' - ' . $response->body());
+            Log::warning('TMDB TV Show Details Failed: '.$response->status().' - '.$response->body());
+
             return null;
         } catch (\Exception $e) {
-            Log::error('TMDB TV Show Details Error: ' . $e->getMessage());
+            Log::error('TMDB TV Show Details Error: '.$e->getMessage());
+
             return null;
         }
     }
@@ -97,7 +108,7 @@ class TmdbService
     public function getSeasonDetails(int $tvId, int $seasonNumber): ?array
     {
         try {
-            $response = Http::get(self::BASE_URL . "/tv/{$tvId}/season/{$seasonNumber}", [
+            $response = Http::get(self::BASE_URL."/tv/{$tvId}/season/{$seasonNumber}", [
                 'api_key' => self::API_KEY,
                 'language' => 'en-US',
             ]);
@@ -108,7 +119,8 @@ class TmdbService
 
             return null;
         } catch (\Exception $e) {
-            Log::error('TMDB Season Details Error: ' . $e->getMessage());
+            Log::error('TMDB Season Details Error: '.$e->getMessage());
+
             return null;
         }
     }
@@ -123,26 +135,31 @@ class TmdbService
         }
 
         try {
-            // Ensure imagePath starts with '/' if it doesn't
-            if (!str_starts_with($imagePath, '/')) {
-                $imagePath = '/' . $imagePath;
-            }
-            
+            // Callers historically pass either /poster.jpg, /t/p/w500/poster.jpg,
+            // or a complete TMDB URL. Normalize once before building the URL.
+            $imagePath = parse_url($imagePath, PHP_URL_PATH) ?: $imagePath;
+            $imagePath = '/'.ltrim(preg_replace('~^/?t/p/[^/]+/~', '', $imagePath), '/');
+
             // Build the full TMDB image URL
             // Format: https://image.tmdb.org/t/p/{size}{path}
-            $imageUrl = self::IMAGE_BASE_URL . '/' . $size . $imagePath;
-            
+            $imageUrl = self::IMAGE_BASE_URL.'/'.$size.$imagePath;
+
             $extension = pathinfo($imagePath, PATHINFO_EXTENSION) ?: 'jpg';
-            $fileName = 'tmdb_' . md5($imagePath . $size) . '.' . $extension;
+            $fileName = 'tmdb_'.md5($imagePath.$size).'.'.$extension;
             $directory = "tmdb/{$type}s";
             $filePath = "{$directory}/{$fileName}";
+            $target = app(\App\Services\Storage\LaravelAssetObjectStorageService::class)->targetFor('public');
+            $disk = app(StorageTargetRegistry::class)->disk($target);
 
-            // Create directory if it doesn't exist
-            if (!Storage::disk('public')->exists($directory)) {
-                Storage::disk('public')->makeDirectory($directory, 0755, true);
+            // Existing local installs continue returning canonical relative
+            // paths. When a logical Contabo/R2/managed target is selected,
+            // new artwork is written there and returns that target's stable
+            // public URL rather than a generic Laravel disk alias.
+            if ($disk->exists($filePath)) {
+                return $target === null
+                    ? $filePath
+                    : $target->publicObjectUrl($filePath);
             }
-
-            $fullPath = Storage::disk('public')->path($filePath);
 
             // Download image with proper headers and validation
             $response = Http::timeout(30)
@@ -151,36 +168,46 @@ class TmdbService
                 ])
                 ->get($imageUrl);
 
-            if (!$response->successful()) {
-                Log::error('TMDB Image Download Failed: HTTP ' . $response->status() . ' - ' . $imageUrl);
+            if (! $response->successful()) {
+                Log::error('TMDB Image Download Failed: HTTP '.$response->status().' - '.$imageUrl);
+
                 return null;
             }
 
             $imageContent = $response->body();
-            
+
             // Validate it's actually an image (check magic bytes)
             $imageInfo = @getimagesizefromstring($imageContent);
             if ($imageInfo === false) {
-                Log::error('TMDB Image Download: Invalid image data received - ' . $imageUrl);
+                Log::error('TMDB Image Download: Invalid image data received - '.$imageUrl);
                 // Check if it's HTML (error page)
                 if (str_starts_with(trim($imageContent), '<')) {
-                    Log::error('TMDB Image Download: Received HTML instead of image - ' . substr($imageContent, 0, 200));
+                    Log::error('TMDB Image Download: Received HTML instead of image - '.substr($imageContent, 0, 200));
                 }
+
                 return null;
             }
 
-            // Save the image
-            file_put_contents($fullPath, $imageContent);
+            if ($disk->put($filePath, $imageContent, ['visibility' => 'public']) !== true) {
+                Log::error('TMDB Image Download: storage provider did not confirm the write - '.$filePath);
 
-            // Verify file was saved correctly
-            if (!file_exists($fullPath) || filesize($fullPath) === 0) {
-                Log::error('TMDB Image Download: File save failed - ' . $fullPath);
                 return null;
             }
 
-            return $filePath;
+            // Verify the configured destination instead of assuming a local
+            // path exists. This works for S3-compatible disks and local disk.
+            if (! $disk->exists($filePath) || (int) $disk->size($filePath) === 0) {
+                Log::error('TMDB Image Download: File save failed - '.$filePath);
+
+                return null;
+            }
+
+            return $target === null
+                ? $filePath
+                : $target->publicObjectUrl($filePath);
         } catch (\Exception $e) {
-            Log::error('TMDB Image Download Error: ' . $e->getMessage() . ' - URL: ' . ($imageUrl ?? 'N/A'));
+            Log::error('TMDB Image Download Error: '.$e->getMessage().' - URL: '.($imageUrl ?? 'N/A'));
+
             return null;
         }
     }
@@ -194,21 +221,81 @@ class TmdbService
             return null;
         }
 
-        return self::IMAGE_BASE_URL . '/' . $size . $imagePath;
+        return self::IMAGE_BASE_URL.'/'.$size.$imagePath;
     }
 
     /**
      * Format movie data from TMDB for our database
      */
+    /**
+     * Best title logo from a TMDB images.logos list: English or language-neutral,
+     * PNG (renders everywhere), then highest rated, then widest.
+     *
+     * @param  array<int, array<string, mixed>>  $logos
+     */
+    public static function pickLogoPath(array $logos): ?string
+    {
+        $candidates = array_values(array_filter($logos, function ($logo): bool {
+            $path = (string) ($logo['file_path'] ?? '');
+            $language = $logo['iso_639_1'] ?? null;
+
+            return $path !== '' && str_ends_with(strtolower($path), '.png') && ($language === 'en' || $language === null || $language === '');
+        }));
+        if ($candidates === []) {
+            return null;
+        }
+        usort($candidates, function (array $a, array $b): int {
+            $language = (int) (($b['iso_639_1'] ?? null) === 'en') <=> (int) (($a['iso_639_1'] ?? null) === 'en');
+            if ($language !== 0) {
+                return $language;
+            }
+            $vote = (float) ($b['vote_average'] ?? 0) <=> (float) ($a['vote_average'] ?? 0);
+
+            return $vote !== 0 ? $vote : ((int) ($b['width'] ?? 0) <=> (int) ($a['width'] ?? 0));
+        });
+
+        return (string) $candidates[0]['file_path'];
+    }
+
+    /** TMDB file path of the best title logo for a movie or TV show, or null. */
+    public function findTitleLogoPath(string $kind, int $tmdbId): ?string
+    {
+        try {
+            $response = Http::timeout(15)->get(self::BASE_URL.'/'.($kind === 'tv' ? 'tv' : 'movie')."/{$tmdbId}/images", [
+                'api_key' => self::API_KEY,
+                'include_image_language' => 'en,null',
+            ]);
+            if (! $response->successful()) {
+                return null;
+            }
+
+            return self::pickLogoPath($response->json('logos') ?? []);
+        } catch (\Exception $e) {
+            Log::warning('TMDB logo lookup failed: '.$e->getMessage());
+
+            return null;
+        }
+    }
+
+    /** TMDB-hosted URL of the best title logo (not stored); see TitleLogoImporter to store it. */
+    public function getTitleLogo(string $kind, int $tmdbId): ?string
+    {
+        return $this->getImageUrl($this->findTitleLogoPath($kind, $tmdbId), 'w500');
+    }
+
     public function formatMovieData(array $tmdbData): array
     {
+        $productionCountryCodes = $this->extractCountryCodes($tmdbData['production_countries'] ?? []);
+
         return [
+            'metadata_source' => 'tmdb',
             'tmdb_id' => $tmdbData['id'] ?? null,
             'imdb_id' => $tmdbData['external_ids']['imdb_id'] ?? null,
             'title' => $tmdbData['title'] ?? '',
             'description' => $tmdbData['overview'] ?? '',
             'thumbnail' => $this->getImageUrl($tmdbData['poster_path'] ?? null),
             'backdrop' => $this->getImageUrl($tmdbData['backdrop_path'] ?? null, 'w1280'),
+            'logo' => $this->getImageUrl(self::pickLogoPath($tmdbData['images']['logos'] ?? []), 'w500'),
             'rating' => isset($tmdbData['vote_average']) ? round($tmdbData['vote_average'], 1) : 0,
             'release_date' => $tmdbData['release_date'] ?? null,
             'duration' => isset($tmdbData['runtime']) && $tmdbData['runtime'] ? $this->formatRuntime($tmdbData['runtime']) : null,
@@ -222,11 +309,13 @@ class TmdbService
             'vote_count' => $tmdbData['vote_count'] ?? 0,
             'homepage' => $tmdbData['homepage'] ?? null,
             'certificate' => $this->extractCertificate(
-                isset($tmdbData['release_dates']['results']) 
-                    ? $tmdbData['release_dates']['results'] 
+                isset($tmdbData['release_dates']['results'])
+                    ? $tmdbData['release_dates']['results']
                     : []
             ),
             'country' => $this->extractCountry($tmdbData['production_countries'] ?? []),
+            'origin_country_code' => $productionCountryCodes[0] ?? null,
+            'production_country_codes' => $productionCountryCodes,
             'language' => $this->extractLanguage($tmdbData['spoken_languages'] ?? []),
             'genres' => $this->extractGenres($tmdbData['genres'] ?? []),
             'cast' => $this->extractCast($tmdbData['credits']['cast'] ?? []),
@@ -244,13 +333,18 @@ class TmdbService
      */
     public function formatTvShowData(array $tmdbData): array
     {
+        $productionCountryCodes = $this->extractCountryCodes($tmdbData['production_countries'] ?? []);
+        $originCountryCodes = $this->extractCountryCodes($tmdbData['origin_country'] ?? []);
+
         return [
+            'metadata_source' => 'tmdb',
             'tmdb_id' => $tmdbData['id'] ?? null,
             'imdb_id' => $tmdbData['external_ids']['imdb_id'] ?? null,
             'title' => $tmdbData['name'] ?? '',
             'description' => $tmdbData['overview'] ?? '',
             'thumbnail' => $this->getImageUrl($tmdbData['poster_path'] ?? null),
             'backdrop' => $this->getImageUrl($tmdbData['backdrop_path'] ?? null, 'w1280'),
+            'logo' => $this->getImageUrl(self::pickLogoPath($tmdbData['images']['logos'] ?? []), 'w500'),
             'rating' => isset($tmdbData['vote_average']) ? round($tmdbData['vote_average'], 1) : 0,
             'release_date' => $tmdbData['first_air_date'] ?? null,
             'duration' => isset($tmdbData['episode_run_time'][0]) && $tmdbData['episode_run_time'][0] ? $this->formatRuntime($tmdbData['episode_run_time'][0]) : null,
@@ -263,6 +357,10 @@ class TmdbService
             'homepage' => $tmdbData['homepage'] ?? null,
             'certificate' => $this->extractTvCertificate($tmdbData['content_ratings']['results'] ?? []),
             'country' => $this->extractCountry($tmdbData['production_countries'] ?? []),
+            // TMDB gives TV origin explicitly. Production location is only a
+            // fallback when TMDB has not supplied an origin country.
+            'origin_country_code' => $originCountryCodes[0] ?? $productionCountryCodes[0] ?? null,
+            'production_country_codes' => $productionCountryCodes,
             'language' => $this->extractLanguage($tmdbData['spoken_languages'] ?? []),
             'genres' => $this->extractGenres($tmdbData['genres'] ?? []),
             'cast' => $this->extractCast($tmdbData['credits']['cast'] ?? []),
@@ -285,6 +383,7 @@ class TmdbService
         if ($hours > 0) {
             return "{$hours}h {$mins}m";
         }
+
         return "{$mins}m";
     }
 
@@ -292,10 +391,11 @@ class TmdbService
     {
         // Extract US certification
         foreach ($releaseDates as $country) {
-            if (isset($country['iso_3166_1']) && $country['iso_3166_1'] === 'US' && !empty($country['release_dates'])) {
+            if (isset($country['iso_3166_1']) && $country['iso_3166_1'] === 'US' && ! empty($country['release_dates'])) {
                 return $country['release_dates'][0]['certification'] ?? null;
             }
         }
+
         return null;
     }
 
@@ -307,30 +407,44 @@ class TmdbService
                 return $rating['rating'] ?? null;
             }
         }
+
         return null;
     }
 
     private function extractCountry(array $countries): ?string
     {
-        if (empty($countries) || !isset($countries[0]['name'])) {
+        if (empty($countries) || ! isset($countries[0]['name'])) {
             return null;
         }
+
         return $countries[0]['name'];
+    }
+
+    /** @return array<int, string> */
+    private function extractCountryCodes(array $countries): array
+    {
+        return collect($countries)
+            ->map(fn ($country) => strtoupper((string) (is_array($country) ? ($country['iso_3166_1'] ?? '') : $country)))
+            ->filter(fn (string $code) => preg_match('/^[A-Z]{2}$/', $code) === 1)
+            ->unique()
+            ->values()
+            ->all();
     }
 
     private function extractLanguage(array $languages): ?string
     {
-        if (empty($languages) || !isset($languages[0]['english_name'])) {
+        if (empty($languages) || ! isset($languages[0]['english_name'])) {
             return null;
         }
+
         return $languages[0]['english_name'];
     }
 
     private function extractGenres(array $genres): array
     {
-        return array_map(function($g) {
+        return array_map(function ($g) {
             return $g['name'] ?? '';
-        }, array_filter($genres, fn($g) => isset($g['name'])));
+        }, array_filter($genres, fn ($g) => isset($g['name'])));
     }
 
     private function extractCast(array $cast): array
@@ -353,7 +467,7 @@ class TmdbService
         $producers = [];
 
         foreach ($crew as $member) {
-            if (!isset($member['id']) || !isset($member['name'])) {
+            if (! isset($member['id']) || ! isset($member['name'])) {
                 continue;
             }
 
@@ -395,17 +509,16 @@ class TmdbService
                 'type' => $video['type'] ?? 'Trailer', // Trailer, Teaser, etc.
                 'size' => $video['size'] ?? null,
             ];
-        }, array_filter($videos, function($v) {
-            return isset($v['site']) && isset($v['type']) && 
+        }, array_filter($videos, function ($v) {
+            return isset($v['site']) && isset($v['type']) &&
                    $v['site'] === 'YouTube' && $v['type'] === 'Trailer';
         }));
     }
 
     private function extractKeywords(array $keywords): array
     {
-        return array_map(function($k) {
+        return array_map(function ($k) {
             return $k['name'] ?? '';
-        }, array_filter($keywords, fn($k) => isset($k['name'])));
+        }, array_filter($keywords, fn ($k) => isset($k['name'])));
     }
 }
-

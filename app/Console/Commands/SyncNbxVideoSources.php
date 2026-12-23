@@ -53,6 +53,7 @@ class SyncNbxVideoSources extends Command
         }
 
         if (! $this->argument('video_source_id') && ! $this->option('movie-id') && ! $this->option('episode-id')) {
+            $query->where(fn ($q) => $q->whereNull('metadata->nbx_sync_status')->orWhere('metadata->nbx_sync_status', '!=', 'remote_missing'));
             $staleFailedCutoff = now()->subMinutes(self::STALE_FAILED_MINUTES);
             $query->where(function ($query) use ($staleFailedCutoff): void {
                 $query->where('metadata->nbx_sync_status', 'failed')
@@ -72,11 +73,19 @@ class SyncNbxVideoSources extends Command
         $synced = 0;
         $failed = 0;
 
-        $query->chunkById(50, function ($sources) use ($service, &$synced, &$failed): void {
+        $query->chunkById(50, function ($sources) use ($service, &$synced, &$failed) {
             foreach ($sources as $source) {
                 try {
                     $wasFailed = (($source->metadata ?? [])['fetch_status'] ?? null) === 'failed';
-                    $service->sync($source);
+                    $result = $service->sync($source);
+                    if (in_array(data_get($result->metadata, 'nbx_sync_status'), ['failed','remote_missing'], true)) {
+                        $failed++;
+                        if ((int) data_get($result->metadata, 'nbx_sync_http_status') === 429) {
+                            $this->warn('NBX rate limited this batch. Stopping.');
+                            return false;
+                        }
+                        continue;
+                    }
                     $synced++;
 
                     if ($wasFailed) {

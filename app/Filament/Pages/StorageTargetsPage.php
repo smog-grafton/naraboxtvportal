@@ -2,11 +2,14 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Concerns\AuthorizesPageAccess;
 use App\Services\Storage\AutomaticStorageSelector;
 use Filament\Pages\Page;
 
 class StorageTargetsPage extends Page
 {
+    use AuthorizesPageAccess;
+
     protected static ?string $navigationIcon = 'heroicon-o-circle-stack';
 
     protected static ?string $navigationLabel = 'Storage Targets';

@@ -7,6 +7,7 @@ use App\Models\MediaLibrary;
 use App\Models\VJ;
 use App\Services\AccountSecurityService;
 use App\Services\SecurityEventService;
+use App\Services\SubscriptionEntitlementService;
 use Filament\Actions;
 use Filament\Forms;
 use Filament\Notifications\Notification;
@@ -22,9 +23,33 @@ class EditUser extends EditRecord
         $user = $this->record;
 
         return [
+            Actions\Action::make('grant_subscription')
+                ->label('Grant subscription')
+                ->icon('heroicon-o-gift')
+                ->color('success')
+                ->visible(fn () => UserResource::canManageSubscriptions())
+                ->form(UserResource::subscriptionGrantForm())
+                ->action(function (array $data) use ($user): void {
+                    $plan = \App\Models\SubscriptionPlan::query()->findOrFail($data['subscription_plan_id']);
+                    $grant = app(SubscriptionEntitlementService::class)->grant($user, $plan, $data, auth()->user());
+                    Notification::make()->title('Subscription grant recorded')
+                        ->body('Effective through '.$grant->expires_at?->toIso8601String())
+                        ->success()->send();
+                    $this->refreshFormData(['plan', 'plan_status', 'renewal_date']);
+                }),
+            Actions\Action::make('inspect_playback_access')
+                ->label('Inspect playback access')
+                ->icon('heroicon-o-magnifying-glass')
+                ->visible(fn () => UserResource::canManageSubscriptions())
+                ->action(function () use ($user): void {
+                    $state = app(SubscriptionEntitlementService::class)->resolve($user);
+                    Notification::make()->title('Playback entitlement: '.$state['effective_status'])
+                        ->body(($state['plan_name'] ?? 'FREE').' · '.($state['access_reason_code'] ?? 'NO_ENTITLEMENT'))
+                        ->persistent()->send();
+                }),
             Actions\Action::make('restrict_payments')
                 ->label('Restrict Payments')->icon('heroicon-o-no-symbol')->color('warning')->requiresConfirmation()
-                ->visible(fn () => $user->account_status === 'ACTIVE' && ! $user->isAdmin())
+                ->visible(fn () => UserResource::canManageUserSecurity() && $user->account_status === 'ACTIVE' && ! $user->isAdmin())
                 ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                 ->action(function (array $data) use ($user): void {
                     app(AccountSecurityService::class)->restrictPayments($user, $data['reason'], $data['notes'] ?? null, 'MANUAL', auth()->user());
@@ -51,7 +76,7 @@ class EditUser extends EditRecord
                 }),
             Actions\Action::make('restore_active')
                 ->label('Restore Active')->icon('heroicon-o-check-circle')->color('success')->requiresConfirmation()
-                ->visible(fn () => $user->account_status !== 'ACTIVE')
+                ->visible(fn () => UserResource::canManageUserSecurity() && $user->account_status !== 'ACTIVE')
                 ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                 ->action(function (array $data) use ($user): void {
                     app(AccountSecurityService::class)->activate($user, $data['reason'], $data['notes'] ?? null, auth()->user());
@@ -59,6 +84,7 @@ class EditUser extends EditRecord
                 }),
             Actions\Action::make('force_logout')
                 ->label('Force Logout')->icon('heroicon-o-arrow-right-start-on-rectangle')->requiresConfirmation()
+                ->visible(fn () => UserResource::canManageUserSecurity())
                 ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                 ->action(function (array $data) use ($user): void {
                     app(AccountSecurityService::class)->revokeSessions($user);

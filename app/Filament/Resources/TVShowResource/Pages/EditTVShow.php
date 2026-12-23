@@ -4,6 +4,9 @@ namespace App\Filament\Resources\TVShowResource\Pages;
 
 use App\Events\ShowPublished;
 use App\Filament\Resources\TVShowResource;
+use App\Filament\Support\TitleEditActions;
+use App\Services\ContentCreation\TitleAccessRules;
+use App\Services\ContentCreation\TmdbSeasonImporter;
 use App\Services\CampaignService;
 use App\Models\PushNotification;
 use App\Services\PushNotificationService;
@@ -24,6 +27,8 @@ use Illuminate\Support\Facades\DB;
 
 class EditTVShow extends EditRecord
 {
+    use \App\Filament\Concerns\NormalizesArtwork;
+
     protected static string $resource = TVShowResource::class;
 
     protected function getHeaderActions(): array
@@ -57,6 +62,13 @@ class EditTVShow extends EditRecord
                 ->action(function () {
                     $this->importSeasonsAndEpisodes();
                 }),
+            \App\Filament\Support\TitleLogoActions::editPageAction(fn () => $this->record),
+            TitleEditActions::retryEnrichment(fn () => $this->record),
+            TitleEditActions::saveAsTemplate(
+                'tv',
+                fn (): ?int => $this->record->vj_id ? (int) $this->record->vj_id : null,
+                fn (): array => TitleEditActions::settingsFromTitle($this->record, (array) $this->data, 'tv'),
+            ),
             Actions\ViewAction::make(),
             Actions\DeleteAction::make(),
         ];
@@ -64,15 +76,21 @@ class EditTVShow extends EditRecord
 
     protected function mutateFormDataBeforeSave(array $data): array
     {
-        // Ensure primary category_id is in categories pivot
-        if (!empty($data['category_id'])) {
-            $data['categories'] = $data['categories'] ?? [];
-            if (!in_array($data['category_id'], $data['categories'])) {
-                $data['categories'][] = $data['category_id'];
+        $data = $this->normalizeArtwork($data);
+        $data = TitleAccessRules::enforce($data);
+
+        if (\App\Services\ContentAutoActivationService::managesInitialPublication($this->record)) {
+            $data['publication_status'] = ($data['keep_publication_intent'] ?? false)
+                && ($data['content_status'] ?? '') === 'published' ? 'awaiting_source' : 'held';
+            if ($data['publication_status'] === 'awaiting_source' && $this->record->editorial_status === 'not_submitted') {
+                $data['editorial_status'] = 'approved';
             }
+            unset($data['keep_publication_intent']);
+            $data['is_active'] = false;
+            return $data;
         }
 
-        if (($this->record->submission_origin ?? 'administrator') === 'administrator'
+        if (($data['is_active'] ?? false) && ($this->record->submission_origin ?? 'administrator') === 'administrator'
             && ($data['content_status'] ?? $this->record->content_status) === 'published') {
             $data['submission_origin'] = 'administrator';
             $data['publication_status'] = 'published';
@@ -86,6 +104,13 @@ class EditTVShow extends EditRecord
 
     protected function afterSave(): void
     {
+        // Saving fills a missing logo, poster/backdrop copy and trailer from TMDB (after the response).
+        \App\Jobs\ImportTitleArtwork::schedule($this->record);
+        if ($this->record->category_id) {
+            // Keep the primary category (e.g. VJ Translated) in the pivot.
+            $this->record->categories()->syncWithoutDetaching([(int) $this->record->category_id]);
+        }
+        app(\App\Services\ContentAutoActivationService::class)->intentChanged($this->record);
         $tvShow = $this->record;
         $formState = $this->form->getState();
 
@@ -108,8 +133,8 @@ class EditTVShow extends EditRecord
             PushNotificationService::send($notification);
         }
 
-        if ($tvShow->is_active && ($tvShow->content_status ?? 'published') === 'published') {
-            event(new ShowPublished($tvShow));
+        if ($tvShow->wasChanged('published_at') && $tvShow->is_active && ($tvShow->content_status ?? 'published') === 'published') {
+            DB::afterCommit(fn () => event(new ShowPublished($tvShow)));
         }
 
         if (!empty($formState['send_email_on_save']) && $tvShow->is_active && ($tvShow->content_status ?? 'published') === 'published') {
@@ -301,56 +326,19 @@ class EditTVShow extends EditRecord
                         'name' => $keywordName,
                     ]);
                 }
-
-                // Import seasons and episodes
-                // Find or create corresponding movie entry for this TV show
-                $movie = Movie::where('media_type', 'SERIES')
-                    ->where('title', $tvShow->title)
-                    ->first();
-                
-                // If no movie entry exists, create one
-                if (!$movie) {
-                    $movie = Movie::create([
-                        'title' => $tvShow->title,
-                        'slug' => $tvShow->slug,
-                        'description' => $tvShow->description,
-                        'thumbnail' => $tvShow->thumbnail,
-                        'backdrop' => $tvShow->backdrop,
-                        'rating' => $tvShow->rating,
-                        'release_date' => $tvShow->release_date,
-                        'category_id' => $tvShow->category_id,
-                        'vj_id' => $tvShow->vj_id,
-                        'media_type' => 'SERIES',
-                        'access_type' => $tvShow->access_type,
-                        'is_free' => $tvShow->is_free,
-                        'is_premium' => $tvShow->is_premium,
-                        'price_rent' => $tvShow->price_rent,
-                        'price_buy' => $tvShow->price_buy,
-                        'is_active' => $tvShow->is_active,
-                    ]);
-                }
-                
-                foreach ($formattedData['seasons'] as $seasonData) {
-                    if ($seasonData['season_number'] == 0) continue; // Skip specials
-                    
-                    $season = Season::firstOrCreate(
-                        ['tv_show_id' => $tvShow->id, 'number' => $seasonData['season_number']],
-                        [
-                            'media_id' => $movie->id,
-                            'title' => $seasonData['name'],
-                            'description' => $seasonData['overview'] ?? null,
-                        ]
-                    );
-
-                    // Get season details from TMDB and import episodes
-                    $this->importSeasonEpisodes($tmdbService, $tvShow, $season, $seasonData['season_number']);
-                }
             });
+
+            // Seasons/episodes: fill-only, matched by number, never touching
+            // existing episode media or hand edits.
+            $summary = app(TmdbSeasonImporter::class)->import($tvShow->fresh(), (array) ($formattedData['seasons'] ?? []));
+
+            // Title logo, stored with the other artwork (fill-only).
+            app(\App\Services\Catalog\TitleLogoImporter::class)->import($tvShow->fresh());
 
             Notification::make()
                 ->success()
                 ->title('TMDB Data Imported')
-                ->body('Successfully imported all metadata, seasons, and episodes from TMDB.')
+                ->body('Metadata imported. Seasons added: '.$summary['seasons_created'].', episodes added: '.$summary['episodes_created'].', episodes filled: '.$summary['episodes_filled'].'.')
                 ->send();
 
             // Refresh form data - set thumbnail_url and backdrop_url if they're URLs
@@ -389,135 +377,22 @@ class EditTVShow extends EditRecord
 
     private function importSeasonsAndEpisodes(): void
     {
-        try {
-            $tvShow = $this->record;
-            
-            if (!$tvShow->tmdb_id) {
-                Notification::make()
-                    ->warning()
-                    ->title('TMDB ID Required')
-                    ->body('Please set the TMDB ID for this TV show first.')
-                    ->send();
-                return;
-            }
+        $tvShow = $this->record;
+        if (! $tvShow->tmdb_id) {
+            Notification::make()->warning()->title('TMDB ID Required')
+                ->body('Please set the TMDB ID for this TV show first.')->send();
 
-            $tmdbService = app(TmdbService::class);
-            
-            // Get TV show details to get all seasons
-            $tmdbData = $tmdbService->getTvShowDetails($tvShow->tmdb_id);
-            
-            if (!$tmdbData || !isset($tmdbData['seasons'])) {
-                Notification::make()
-                    ->warning()
-                    ->title('Import Failed')
-                    ->body('Could not fetch seasons from TMDB.')
-                    ->send();
-                return;
-            }
-
-            // Find or create corresponding movie entry
-            $movie = Movie::where('media_type', 'SERIES')
-                ->where('title', $tvShow->title)
-                ->first();
-            
-            if (!$movie) {
-                $movie = Movie::create([
-                    'title' => $tvShow->title,
-                    'slug' => $tvShow->slug,
-                    'description' => $tvShow->description,
-                    'thumbnail' => $tvShow->thumbnail,
-                    'backdrop' => $tvShow->backdrop,
-                    'rating' => $tvShow->rating,
-                    'release_date' => $tvShow->release_date,
-                    'category_id' => $tvShow->category_id,
-                    'vj_id' => $tvShow->vj_id,
-                    'media_type' => 'SERIES',
-                    'access_type' => $tvShow->access_type,
-                    'is_free' => $tvShow->is_free,
-                    'is_premium' => $tvShow->is_premium,
-                    'price_rent' => $tvShow->price_rent,
-                    'price_buy' => $tvShow->price_buy,
-                    'is_active' => $tvShow->is_active,
-                ]);
-            }
-
-            $seasonsImported = 0;
-            $episodesImported = 0;
-
-            DB::transaction(function () use ($tmdbData, $tvShow, $tmdbService, $movie, &$seasonsImported, &$episodesImported) {
-                foreach ($tmdbData['seasons'] as $seasonData) {
-                    if (($seasonData['season_number'] ?? 0) == 0) continue; // Skip specials
-                    
-                    $season = Season::firstOrCreate(
-                        ['tv_show_id' => $tvShow->id, 'number' => $seasonData['season_number']],
-                        [
-                            'media_id' => $movie->id,
-                            'title' => $seasonData['name'] ?? "Season {$seasonData['season_number']}",
-                            'description' => $seasonData['overview'] ?? null,
-                        ]
-                    );
-                    
-                    // Update media_id if it was missing
-                    if (!$season->media_id) {
-                        $season->update(['media_id' => $movie->id]);
-                    }
-
-                    $seasonsImported++;
-                    
-                    // Import episodes for this season
-                    $episodeCount = $this->importSeasonEpisodes($tmdbService, $tvShow, $season, $seasonData['season_number']);
-                    $episodesImported += $episodeCount;
-                }
-            });
-
-            Notification::make()
-                ->success()
-                ->title('Seasons & Episodes Imported')
-                ->body("Successfully imported {$seasonsImported} seasons and {$episodesImported} episodes.")
-                ->send();
-                
-        } catch (\Exception $e) {
-            Notification::make()
-                ->danger()
-                ->title('Import Error')
-                ->body('Error importing seasons and episodes: ' . $e->getMessage())
-                ->send();
+            return;
         }
-    }
 
-    private function importSeasonEpisodes(TmdbService $tmdbService, TVShow $tvShow, Season $season, int $seasonNumber): int
-    {
-        $episodeCount = 0;
-        
-        try {
-            // Get season details from TMDB
-            $seasonDetails = $tmdbService->getSeasonDetails($tvShow->tmdb_id, $seasonNumber);
-            
-            if ($seasonDetails && isset($seasonDetails['episodes']) && is_array($seasonDetails['episodes'])) {
-                foreach ($seasonDetails['episodes'] as $episodeData) {
-                    if (!isset($episodeData['episode_number']) || !isset($episodeData['name'])) {
-                        continue;
-                    }
-                    
-                    Episode::updateOrCreate(
-                        ['season_id' => $season->id, 'number' => $episodeData['episode_number']],
-                        [
-                            'title' => $episodeData['name'],
-                            'description' => $episodeData['overview'] ?? null,
-                            'thumbnail' => $tmdbService->getImageUrl($episodeData['still_path'] ?? null),
-                            'duration' => isset($episodeData['runtime']) && $episodeData['runtime'] 
-                                ? $tmdbService->formatRuntime($episodeData['runtime']) 
-                                : null,
-                            'download_enabled' => true,
-                        ]
-                    );
-                    $episodeCount++;
-                }
-            }
-        } catch (\Exception $e) {
-            \Log::error("Error importing episodes for season {$seasonNumber}: " . $e->getMessage());
-        }
-        
-        return $episodeCount;
+        $summary = app(TmdbSeasonImporter::class)->import($tvShow);
+        $failed = $summary['failed_seasons'] === [] ? '' : ' TMDB did not return season(s) '.implode(', ', $summary['failed_seasons']).'; try again later.';
+
+        Notification::make()
+            ->{$summary['failed_seasons'] === [] ? 'success' : 'warning'}()
+            ->title('Seasons & Episodes Imported')
+            ->body('Seasons added: '.$summary['seasons_created'].', episodes added: '.$summary['episodes_created']
+                .', episodes filled: '.$summary['episodes_filled'].'. Existing episodes and their media were not changed.'.$failed)
+            ->send();
     }
 }

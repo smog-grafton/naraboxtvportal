@@ -8,7 +8,11 @@ use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
+use App\Filament\Support\EpisodeSourceActions;
 use App\Models\Episode;
+use Filament\Forms\Get;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\DB;
 
 class EpisodesRelationManager extends RelationManager
 {
@@ -50,6 +54,14 @@ class EpisodesRelationManager extends RelationManager
                             ->default(true)
                             ->helperText('Allow users to download this episode'),
                     ]),
+                Forms\Components\Section::make('Video source (optional)')
+                    ->description('Paste a link to add the first video source with the show\'s source defaults. Leave blank to create only the episode.')
+                    ->visibleOn('create')
+                    ->schema(EpisodeSourceActions::fields(
+                        fn (Get $get): Episode => (new Episode)->setRelation('season', $this->getOwnerRecord()),
+                        required: false,
+                        prefix: 'first_source.',
+                    )),
             ]);
     }
 
@@ -78,7 +90,24 @@ class EpisodesRelationManager extends RelationManager
                     ->label('Downloads Enabled'),
             ])
             ->headerActions([
-                Tables\Actions\CreateAction::make(),
+                Tables\Actions\CreateAction::make()
+                    ->mountUsing(function (Form $form): void {
+                        $form->fill(['download_enabled' => true, 'first_source' => collect(EpisodeSourceActions::defaults($this->getOwnerRecord()->tvShow))
+                            ->all()]);
+                    })
+                    ->using(function (array $data): Model {
+                        $source = $data['first_source'] ?? [];
+                        unset($data['first_source']);
+
+                        // The episode and its pending source commit together;
+                        // the import is dispatched after commit.
+                        return DB::transaction(function () use ($data, $source): Model {
+                            $episode = $this->getRelationship()->create($data);
+                            EpisodeSourceActions::reserve($episode, (array) $source, 'episode_create');
+
+                            return $episode;
+                        });
+                    }),
             ])
             ->actions([
                 Tables\Actions\Action::make('manage_video_sources')
@@ -87,6 +116,7 @@ class EpisodesRelationManager extends RelationManager
                     ->color('info')
                     ->url(fn (Episode $record) => \App\Filament\Resources\EpisodeResource::getUrl('edit', ['record' => $record]))
                     ->openUrlInNewTab(),
+                EpisodeSourceActions::forEpisode(),
                 Tables\Actions\EditAction::make(),
                 Tables\Actions\DeleteAction::make(),
             ])

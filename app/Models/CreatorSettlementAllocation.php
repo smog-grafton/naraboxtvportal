@@ -16,4 +16,9 @@ class CreatorSettlementAllocation extends Model
     {
         return ['calculation_snapshot' => 'array'];
     }
+
+    public function content()
+    {
+        return $this->morphTo();
+    }
 }

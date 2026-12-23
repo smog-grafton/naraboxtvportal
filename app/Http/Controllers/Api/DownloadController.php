@@ -6,7 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\DownloadSource;
 use App\Services\ContaboObjectStorageService;
 use App\Services\MediaAccessService;
-use GuzzleHttp\Client as GuzzleClient;
+use App\Services\Storage\StorageTargetRegistry;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
@@ -16,13 +16,15 @@ use Illuminate\Support\Facades\URL;
 /**
  * @group Player & Downloads
  *
- * Download file by download source id (from player response). Access: free or user has purchase/rental/subscription.
+ * Laravel authorizes downloads and issues a provider URL. It never transfers
+ * remote media bytes through the primary PHP-FPM pool.
  */
 class DownloadController extends Controller
 {
     public function __construct(
         private readonly MediaAccessService $mediaAccess,
         private readonly ContaboObjectStorageService $contaboStorage,
+        private readonly StorageTargetRegistry $storageTargets,
     ) {}
 
     private function restrictedPayload(): array
@@ -37,11 +39,9 @@ class DownloadController extends Controller
     }
 
     /**
-     * Exchange an authenticated API request for a short-lived download URL.
-     *
-     * Browsers and native Linking calls cannot attach the Bearer header used to
-     * load the player manifest. A temporary signed URL preserves the entitlement
-     * decision without putting the user's long-lived access token in the URL.
+     * Exchange an authenticated request for a temporary object-storage URL.
+     * The response has the historical metadata fields, but download_url now
+     * points to the delivery system rather than a PHP streaming endpoint.
      */
     public function authorizeDownload(Request $request, $id)
     {
@@ -58,12 +58,22 @@ class DownloadController extends Controller
         }
 
         $expiresAt = now()->addHours(24);
-        $downloadUrl = $this->temporaryObjectStorageUrl($downloadSource, $expiresAt)
-            ?? URL::temporarySignedRoute(
+        $downloadUrl = $this->temporaryObjectStorageUrl($downloadSource, $expiresAt);
+
+        // A Laravel signed link is retained solely for explicitly configured
+        // Nginx X-Accel-Redirect delivery of old local files. It can never
+        // become a remote-download PHP proxy.
+        if ($downloadUrl === null && $this->canUseLocalAccelDelivery($downloadSource)) {
+            $downloadUrl = URL::temporarySignedRoute(
                 'downloads.file',
                 $expiresAt,
                 ['id' => $downloadSource->id]
             );
+        }
+
+        if ($downloadUrl === null) {
+            return $this->deliveryUnavailable($downloadSource);
+        }
 
         return response()->json([
             'download_url' => $downloadUrl,
@@ -75,9 +85,9 @@ class DownloadController extends Controller
     }
 
     /**
-     * Download file. id = download source id. Auth is optional for free content;
-     * paid content requires a Bearer-authenticated request or a temporary URL
-     * issued by authorizeDownload().
+     * Legacy direct endpoint. Authentication/entitlement still happens here;
+     * on success the request is redirected to a provider URL or handed to
+     * Nginx via X-Accel-Redirect. No movie bytes are emitted by PHP.
      */
     public function download(Request $request, $id)
     {
@@ -100,7 +110,6 @@ class DownloadController extends Controller
             ], 403);
         }
 
-        // Resolve user from Bearer token (route has no auth middleware)
         $user = Auth::guard('sanctum')->user();
         $denial = $this->accessDenial($downloadable, $user);
         if ($denial !== null) {
@@ -136,6 +145,14 @@ class DownloadController extends Controller
                 'code' => 'DOWNLOAD_SOURCE_UNAVAILABLE',
                 'error' => 'Content not found',
                 'message' => 'The title attached to this download could not be found.',
+            ], 404);
+        }
+
+        if (! app(\App\Services\CatalogVisibilityService::class)->isVisible($media)) {
+            return response()->json([
+                'code' => 'CATALOGUE_UNAVAILABLE',
+                'error' => 'Content unavailable',
+                'message' => 'This title is not available on this device.',
             ], 404);
         }
 
@@ -181,17 +198,103 @@ class DownloadController extends Controller
     private function temporaryObjectStorageUrl(DownloadSource $downloadSource, mixed $expiresAt): ?string
     {
         $remoteUrl = $this->remoteUrl($downloadSource);
-        if (! $remoteUrl || ! $this->contaboStorage->isContaboPublicUrl($remoteUrl)) {
+        if (! $remoteUrl) {
+            Log::warning('download.storage_url_missing', [
+                'download_source_id' => $downloadSource->id,
+                'storage_target_key' => $downloadSource->storage_target_key,
+            ]);
+
             return null;
         }
 
-        $objectKey = $this->contaboStorage->objectKeyFromPublicUrl($remoteUrl);
-        if (! $objectKey || ! $this->contaboStorage->isConfigured()) {
+        $storedTargetKey = trim((string) $downloadSource->storage_target_key);
+        $candidates = [];
+
+        if ($storedTargetKey !== '') {
+            try {
+                $targetKey = $this->storageTargets->normalizeStoredKey($storedTargetKey);
+                $this->storageTargets->findOrFail($targetKey);
+                $service = $this->serviceForTarget($targetKey);
+                if (! $service->isContaboPublicUrl($remoteUrl)) {
+                    Log::warning('download.storage_target_mismatch', [
+                        'download_source_id' => $downloadSource->id,
+                        'storage_target_key' => $targetKey,
+                        'host' => parse_url($remoteUrl, PHP_URL_HOST),
+                    ]);
+
+                    return null;
+                }
+                $candidates[$targetKey] = $service;
+            } catch (\Throwable $error) {
+                Log::warning('download.storage_target_unavailable', [
+                    'download_source_id' => $downloadSource->id,
+                    'storage_target_key' => $storedTargetKey,
+                    'exception' => $error::class,
+                    'message' => 'The recorded storage target is not available.',
+                ]);
+
+                return null;
+            }
+        } else {
+            // Legacy records have no target key. Match configured, bucket-
+            // specific URL mappings and sign only when exactly one owns it.
+            foreach ($this->storageTargets->all() as $target) {
+                try {
+                    $service = $this->serviceForTarget($target->key);
+                    if ($service->isContaboPublicUrl($remoteUrl)) {
+                        $candidates[$target->key] = $service;
+                    }
+                } catch (\Throwable) {
+                    // An unrelated optional target cannot block this request.
+                }
+            }
+        }
+
+        if ($candidates === []) {
+            Log::warning('download.storage_url_unrecognized', [
+                'download_source_id' => $downloadSource->id,
+                'storage_target_key' => $downloadSource->storage_target_key,
+                'host' => parse_url($remoteUrl, PHP_URL_HOST),
+            ]);
+
+            return null;
+        }
+
+        if (count($candidates) !== 1) {
+            Log::warning('download.storage_url_ambiguous', [
+                'download_source_id' => $downloadSource->id,
+                'storage_target_keys' => array_keys($candidates),
+                'host' => parse_url($remoteUrl, PHP_URL_HOST),
+            ]);
+
+            return null;
+        }
+
+        $targetKey = array_key_first($candidates);
+        $service = $candidates[$targetKey];
+        $objectKey = $service->objectKeyFromPublicUrl($remoteUrl);
+        if (! $objectKey) {
+            Log::warning('download.storage_object_key_missing', [
+                'download_source_id' => $downloadSource->id,
+                'storage_target_key' => $targetKey,
+                'host' => parse_url($remoteUrl, PHP_URL_HOST),
+            ]);
+
+            return null;
+        }
+
+        if (! $service->isConfigured()) {
+            Log::warning('download.storage_not_configured', [
+                'download_source_id' => $downloadSource->id,
+                'storage_target_key' => $targetKey,
+                'reason' => $service->configurationError(),
+            ]);
+
             return null;
         }
 
         try {
-            return Storage::disk($this->contaboStorage->diskName())->temporaryUrl(
+            $url = Storage::disk($service->diskName())->temporaryUrl(
                 $objectKey,
                 $expiresAt,
                 [
@@ -199,9 +302,20 @@ class DownloadController extends Controller
                     'ResponseContentType' => 'application/octet-stream',
                 ],
             );
+
+            if ((bool) config('services.downloads.log_issued_urls', false)) {
+                Log::debug('download.temporary_object_url_issued', [
+                    'download_source_id' => $downloadSource->id,
+                    'storage_target_key' => $targetKey,
+                    'host' => parse_url($remoteUrl, PHP_URL_HOST),
+                ]);
+            }
+
+            return $url;
         } catch (\Throwable $error) {
             Log::warning('download.temporary_object_url_failed', [
                 'download_source_id' => $downloadSource->id,
+                'storage_target_key' => $targetKey,
                 'host' => parse_url($remoteUrl, PHP_URL_HOST),
                 'exception' => $error::class,
                 'message' => $error->getMessage(),
@@ -209,6 +323,13 @@ class DownloadController extends Controller
 
             return null;
         }
+    }
+
+    private function serviceForTarget(string $targetKey): ContaboObjectStorageService
+    {
+        return $targetKey === $this->storageTargets->legacyKey()
+            ? $this->contaboStorage
+            : $this->contaboStorage->forTarget($targetKey);
     }
 
     private function remoteUrl(DownloadSource $downloadSource): ?string
@@ -220,11 +341,11 @@ class DownloadController extends Controller
 
             $candidate = trim($candidate);
             if (str_starts_with($candidate, 'http://') || str_starts_with($candidate, 'https://')) {
-                return $this->normalizeRemoteUrl($candidate);
+                return $candidate;
             }
 
             if ($downloadSource->type === 'url') {
-                return $this->normalizeRemoteUrl('https://'.$candidate);
+                return 'https://'.$candidate;
             }
         }
 
@@ -235,10 +356,8 @@ class DownloadController extends Controller
     {
         $path = $url ? (string) parse_url($url, PHP_URL_PATH) : (string) $downloadSource->file_path;
         $extension = $downloadSource->format ?: pathinfo($path, PATHINFO_EXTENSION) ?: 'mp4';
-
         $title = optional($downloadSource->downloadable)->title;
         $quality = $downloadSource->quality ?: null;
-
         $baseName = trim(collect([$title, $quality])->filter()->implode(' '));
         if ($baseName === '') {
             $baseName = $downloadSource->label ?: pathinfo($path, PATHINFO_FILENAME) ?: 'download';
@@ -251,221 +370,82 @@ class DownloadController extends Controller
         return $safeBaseName.'.'.$safeExtension;
     }
 
-    /**
-     * Serve the file with proper headers
-     * Aggressively tries multiple methods: URL redirect, local file, or fetched file
-     */
     private function serveFile(DownloadSource $downloadSource)
     {
-        // PRIORITY 1: If type is 'url' or URL field exists, proxy the URL so the browser
-        // receives Content-Disposition: attachment instead of opening the media player.
-        if ($downloadSource->type === 'url' || ! empty($downloadSource->url)) {
-            $url = $downloadSource->url;
-            if ($url) {
-                if (! str_starts_with($url, 'http://') && ! str_starts_with($url, 'https://')) {
-                    $url = 'https://'.$url;
-                }
-
-                return $this->streamRemoteUrl($url, $downloadSource);
-            }
+        $deliveryUrl = $this->temporaryObjectStorageUrl($downloadSource, now()->addHours(24));
+        if ($deliveryUrl !== null) {
+            return redirect()->away($deliveryUrl, 302)->header('Cache-Control', 'no-store, private');
         }
 
-        // PRIORITY 2: file_path as URL - proxy instead of redirecting to a streamable URL.
-        if (! empty($downloadSource->file_path)) {
-            $filePath = $downloadSource->file_path;
-            if (str_starts_with($filePath, 'http://') || str_starts_with($filePath, 'https://')) {
-                return $this->streamRemoteUrl($filePath, $downloadSource);
-            }
+        if (($response = $this->localAccelResponse($downloadSource)) !== null) {
+            return $response;
         }
 
-        // PRIORITY 3: For local files, try multiple path formats
-        if (empty($downloadSource->file_path)) {
-            return response()->json([
-                'code' => 'DOWNLOAD_SOURCE_UNAVAILABLE',
-                'error' => 'File path not configured',
-                'message' => 'This download is temporarily unavailable. Try another quality or try again later.',
-                'retryable' => true,
-            ], 404);
+        return $this->deliveryUnavailable($downloadSource);
+    }
+
+    private function canUseLocalAccelDelivery(DownloadSource $downloadSource): bool
+    {
+        return trim((string) config('services.downloads.local_accel_internal_prefix', '')) !== ''
+            && $this->localAccelRelativePath($downloadSource) !== null;
+    }
+
+    private function localAccelResponse(DownloadSource $downloadSource): ?\Illuminate\Http\Response
+    {
+        $prefix = trim((string) config('services.downloads.local_accel_internal_prefix', ''), '/');
+        $relativePath = $this->localAccelRelativePath($downloadSource);
+        if ($prefix === '' || $relativePath === null) {
+            return null;
         }
 
-        // Handle different path formats - try all possible locations
-        $filePath = null;
-        $pathsToTry = [
-            // Try public storage
-            Storage::disk('public')->path($downloadSource->file_path),
-            // Try absolute path as-is
-            $downloadSource->file_path,
-            // Try storage path
-            storage_path('app/public/'.$downloadSource->file_path),
-            // Try public directory
-            public_path($downloadSource->file_path),
-            // Try storage/app
-            storage_path('app/'.$downloadSource->file_path),
-            // Try removing storage/ prefix if present
-            str_replace('storage/', '', $downloadSource->file_path),
-            // Try with public/storage prefix
-            public_path('storage/'.$downloadSource->file_path),
-        ];
-
-        foreach ($pathsToTry as $path) {
-            if ($path && file_exists($path) && is_file($path)) {
-                $filePath = $path;
-                break;
-            }
-        }
-
-        if (! $filePath || ! file_exists($filePath)) {
-            // Last resort: if file_path might be a relative URL, try to construct full URL
-            if (! str_contains($downloadSource->file_path, '://')) {
-                $baseUrl = config('app.url');
-                $relativePath = ltrim($downloadSource->file_path, '/');
-                $fullUrl = $this->normalizeRemoteUrl(rtrim($baseUrl, '/').'/'.$relativePath);
-
-                return $this->streamRemoteUrl($fullUrl, $downloadSource);
-            }
-
-            return response()->json([
-                'code' => 'DOWNLOAD_SOURCE_UNAVAILABLE',
-                'error' => 'File not found on server',
-                'message' => 'This download is temporarily unavailable. Try another quality or try again later.',
-                'retryable' => true,
-            ], 404);
-        }
-
+        $encodedPath = implode('/', array_map('rawurlencode', explode('/', $relativePath)));
         $filename = $this->downloadFilename($downloadSource);
 
-        return response()->download($filePath, $filename, [
+        if ((bool) config('services.downloads.log_issued_urls', false)) {
+            Log::debug('download.local_accel_issued', [
+                'download_source_id' => $downloadSource->id,
+                'internal_location' => '/'.$prefix,
+            ]);
+        }
+
+        return response('', 200, [
             'Content-Type' => 'application/octet-stream',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+            'Cache-Control' => 'private, no-store',
+            'X-Accel-Redirect' => '/'.$prefix.'/'.$encodedPath,
         ]);
     }
 
-    /**
-     * Stream a remote URL to the client with Content-Disposition: attachment so the browser downloads instead of following redirect (which would play, not download).
-     */
-    private function streamRemoteUrl(string $url, DownloadSource $downloadSource)
+    private function localAccelRelativePath(DownloadSource $downloadSource): ?string
     {
-        $url = $this->normalizeRemoteUrl($url);
-        $filename = $this->downloadFilename($downloadSource, $url);
-        $requiresIpv4Fallback = $this->isCdnUrl($url)
-            || $this->contaboStorage->isContaboPublicUrl($url);
-
-        $attempts = $requiresIpv4Fallback
-            ? ['default', 'v4']
-            : ['default'];
-
-        $response = null;
-        $lastError = null;
-
-        foreach ($attempts as $attempt) {
-            $clientConfig = [
-                'timeout' => 600,
-                'connect_timeout' => 30,
-                'allow_redirects' => true,
-            ];
-
-            if ($attempt === 'v4' || $attempt === 'v6') {
-                $clientConfig['force_ip_resolve'] = $attempt;
-            }
-
-            $client = new GuzzleClient($clientConfig);
-
-            try {
-                $response = $client->request('GET', $url, ['stream' => true]);
-                $lastError = null;
-                break;
-            } catch (\Throwable $error) {
-                $lastError = $error;
-            }
+        $path = trim((string) $downloadSource->file_path);
+        if ($path === '' || str_contains($path, '://') || str_contains($path, "\0")) {
+            return null;
         }
 
-        if (! $response) {
-            Log::warning('download.remote_source_unavailable', [
-                'download_source_id' => $downloadSource->id,
-                'host' => parse_url($url, PHP_URL_HOST),
-                'exception' => $lastError ? $lastError::class : null,
-                'message' => $lastError?->getMessage(),
-            ]);
-
-            return response()->json([
-                'code' => 'DOWNLOAD_SOURCE_UNAVAILABLE',
-                'error' => 'Download source is temporarily unavailable.',
-                'message' => 'We could not start this download. Try again shortly or choose another quality.',
-                'retryable' => true,
-            ], 502);
+        $path = str_replace('\\', '/', ltrim($path, '/'));
+        $segments = explode('/', $path);
+        if ($segments === [] || in_array('', $segments, true)
+            || in_array('.', $segments, true) || in_array('..', $segments, true)) {
+            return null;
         }
 
-        $body = $response->getBody();
-        $contentType = $response->getHeaderLine('Content-Type') ?: 'application/octet-stream';
+        return implode('/', $segments);
+    }
 
-        return response()->streamDownload(function () use ($body) {
-            while (! $body->eof()) {
-                echo $body->read(65536);
-                if (ob_get_level()) {
-                    ob_flush();
-                }
-                flush();
-            }
-        }, $filename, [
-            'Content-Type' => $contentType,
-            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+    private function deliveryUnavailable(DownloadSource $downloadSource): \Illuminate\Http\JsonResponse
+    {
+        Log::warning('download.delivery_unavailable', [
+            'download_source_id' => $downloadSource->id,
+            'storage_target_key' => $downloadSource->storage_target_key,
+            'type' => $downloadSource->type,
         ]);
-    }
 
-    private function normalizeRemoteUrl(string $url): string
-    {
-        $parts = parse_url($url);
-        if (! is_array($parts)) {
-            return $url;
-        }
-
-        $scheme = $parts['scheme'] ?? null;
-        $host = $parts['host'] ?? null;
-        if (! is_string($scheme) || ! is_string($host)) {
-            return $url;
-        }
-
-        $normalizedPath = preg_replace('#/+#', '/', (string) ($parts['path'] ?? '/')) ?: '/';
-        $normalizedPath = '/'.ltrim($normalizedPath, '/');
-
-        $rebuilt = $scheme.'://';
-        if (isset($parts['user'])) {
-            $rebuilt .= $parts['user'];
-            if (isset($parts['pass'])) {
-                $rebuilt .= ':'.$parts['pass'];
-            }
-            $rebuilt .= '@';
-        }
-
-        $rebuilt .= $host;
-
-        if (isset($parts['port'])) {
-            $rebuilt .= ':'.$parts['port'];
-        }
-
-        $rebuilt .= $normalizedPath;
-
-        if (isset($parts['query'])) {
-            $rebuilt .= '?'.$parts['query'];
-        }
-
-        if (isset($parts['fragment'])) {
-            $rebuilt .= '#'.$parts['fragment'];
-        }
-
-        return $rebuilt;
-    }
-
-    private function isCdnUrl(string $url): bool
-    {
-        $cdnBase = rtrim((string) config('services.cdn.base_url', ''), '/');
-        if ($cdnBase === '') {
-            return false;
-        }
-
-        $urlHost = (string) (parse_url($url, PHP_URL_HOST) ?: '');
-        $cdnHost = (string) (parse_url($cdnBase, PHP_URL_HOST) ?: '');
-
-        return $urlHost !== '' && $cdnHost !== '' && strcasecmp($urlHost, $cdnHost) === 0;
+        return response()->json([
+            'code' => 'DOWNLOAD_DELIVERY_UNAVAILABLE',
+            'error' => 'Download delivery is temporarily unavailable.',
+            'message' => 'We could not issue a secure download link. Try again shortly or choose another quality.',
+            'retryable' => true,
+        ], 503);
     }
 }

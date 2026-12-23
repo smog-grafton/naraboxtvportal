@@ -26,6 +26,8 @@ class PartnerApplicationService
                     $partner->fill(array_filter([
                         'display_name' => $this->displayName($user, $attributes),
                         'bio' => $this->optionalText($attributes['bio'] ?? null),
+                        'social_links' => $this->links($attributes['social_links'] ?? []) ?: null,
+                        'application_details' => $this->details($attributes) ?: null,
                     ], static fn ($value) => $value !== null));
                     $partner->save();
                 }
@@ -42,6 +44,8 @@ class PartnerApplicationService
                 'slug' => $slug,
                 'referral_code' => $this->uniqueReferralCode(),
                 'bio' => $this->optionalText($attributes['bio'] ?? null),
+                'social_links' => $this->links($attributes['social_links'] ?? []) ?: null,
+                'application_details' => $this->details($attributes) ?: null,
                 'status' => 'pending',
                 'notes' => 'Partner interest submitted through the NaraBox account flow.',
             ]);
@@ -53,6 +57,24 @@ class PartnerApplicationService
         $name = trim((string) ($attributes['display_name'] ?? $user->name ?? 'NaraBox Partner'));
 
         return Str::limit($name !== '' ? $name : 'NaraBox Partner', 255, '');
+    }
+
+    /** @return array<string, string> */
+    private function links(mixed $links): array
+    {
+        return collect(is_array($links) ? $links : [])
+            ->map(fn ($link) => Str::limit(trim((string) $link), 300, ''))
+            ->filter()
+            ->all();
+    }
+
+    /** @return array<string, mixed> */
+    private function details(array $attributes): array
+    {
+        return collect($attributes)
+            ->only(['partner_type', 'audience_size', 'channels', 'location', 'phone', 'plan'])
+            ->filter(fn ($value) => filled($value))
+            ->all();
     }
 
     private function optionalText(mixed $value): ?string

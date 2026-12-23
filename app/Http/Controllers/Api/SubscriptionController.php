@@ -53,6 +53,17 @@ class SubscriptionController extends Controller
         return $out;
     }
 
+    private function planFeatures(SubscriptionPlan $plan): array
+    {
+        $features = $this->normalizeFeatures($plan->features ?? []);
+        $settings = app(\App\Services\DeviceSettings::class)->all();
+        if ($settings['pairing_enabled'] && $plan->device_pairing_enabled) $features[] = 'Pair TVs and phones';
+        if ($plan->max_linked_devices !== null) $features[] = $plan->max_linked_devices.' linked devices';
+        if ($plan->max_concurrent_streams !== null) $features[] = $plan->max_concurrent_streams.' simultaneous streams';
+        if ($settings['sharing_enabled'] && $plan->subscription_sharing_enabled && $plan->max_shared_members > 0) $features[] = 'Share subscription with '.$plan->max_shared_members.' other accounts';
+        return array_values(array_unique($features));
+    }
+
     /**
      * Get all active subscription plans
      */
@@ -67,10 +78,16 @@ class SubscriptionController extends Controller
                     'name' => $plan->name,
                     'slug' => $plan->slug,
                     'description' => $plan->description,
+                    'image_url' => $plan->artwork_path ? app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($plan->artwork_path) : null,
                     'duration_days' => $plan->duration_days,
                     'price' => $plan->price,
                     'currency' => 'UGX',
-                    'features' => $this->normalizeFeatures($plan->features ?? []),
+                    'device_pairing_enabled' => $plan->device_pairing_enabled,
+                    'max_linked_devices' => $plan->max_linked_devices,
+                    'max_concurrent_streams' => $plan->max_concurrent_streams,
+                    'subscription_sharing_enabled' => $plan->subscription_sharing_enabled,
+                    'max_shared_members' => $plan->max_shared_members,
+                    'features' => $this->planFeatures($plan),
                 ];
             });
 
@@ -89,10 +106,16 @@ class SubscriptionController extends Controller
             'name' => $plan->name,
             'slug' => $plan->slug,
             'description' => $plan->description,
+            'image_url' => $plan->artwork_path ? app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($plan->artwork_path) : null,
             'duration_days' => $plan->duration_days,
             'price' => $plan->price,
             'currency' => 'UGX',
-            'features' => $this->normalizeFeatures($plan->features ?? []),
+                    'device_pairing_enabled' => $plan->device_pairing_enabled,
+                    'max_linked_devices' => $plan->max_linked_devices,
+                    'max_concurrent_streams' => $plan->max_concurrent_streams,
+                    'subscription_sharing_enabled' => $plan->subscription_sharing_enabled,
+                    'max_shared_members' => $plan->max_shared_members,
+            'features' => $this->planFeatures($plan),
         ]);
     }
 }

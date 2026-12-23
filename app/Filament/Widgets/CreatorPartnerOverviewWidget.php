@@ -2,12 +2,15 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Services\DashboardMetricsService;
 use Filament\Widgets\StatsOverviewWidget;
 use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class CreatorPartnerOverviewWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 7;
 
     protected ?string $heading = 'Creator and Partner Programs';

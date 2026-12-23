@@ -1,7 +1,7 @@
 <?php
 
 return [
-    'evidence_disk' => env('CREATOR_EVIDENCE_DISK', 'local'),
+    'evidence_disk' => env('CREATOR_EVIDENCE_DISK', 'private'),
     'evidence_retention_days' => (int) env('CREATOR_EVIDENCE_RETENTION_DAYS', 90),
     'verification_challenge_hours' => (int) env('CREATOR_VERIFICATION_CHALLENGE_HOURS', 72),
 
@@ -55,14 +55,14 @@ return [
     ],
 
     'rent' => [
-        'min_minor' => (int) env('CREATOR_RENT_MIN_MINOR', 1_000),
-        'max_minor' => (int) env('CREATOR_RENT_MAX_MINOR', 100_000),
+        'min_minor' => (int) env('CREATOR_RENT_MIN_MINOR', 300),
+        'max_minor' => (int) env('CREATOR_RENT_MAX_MINOR', 1_500),
         'increment_minor' => (int) env('CREATOR_RENT_INCREMENT_MINOR', 500),
         'default_duration_hours' => (int) env('CREATOR_RENT_DURATION_HOURS', 48),
     ],
     'purchase' => [
-        'min_minor' => (int) env('CREATOR_PURCHASE_MIN_MINOR', 2_000),
-        'max_minor' => (int) env('CREATOR_PURCHASE_MAX_MINOR', 500_000),
+        'min_minor' => (int) env('CREATOR_PURCHASE_MIN_MINOR', 500),
+        'max_minor' => (int) env('CREATOR_PURCHASE_MAX_MINOR', 3_000),
         'increment_minor' => (int) env('CREATOR_PURCHASE_INCREMENT_MINOR', 500),
     ],
 

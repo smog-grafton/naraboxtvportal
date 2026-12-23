@@ -40,6 +40,18 @@ class Episode extends Model
         'tags',
     ];
 
+    protected static function booted(): void
+    {
+        static::creating(function (Episode $episode): void {
+            if (\Filament\Facades\Filament::isServing() && ! isset($episode->publication_status)) {
+                $episode->is_active = false;
+                $episode->publication_status = 'awaiting_source';
+                $episode->editorial_status = 'approved';
+                $episode->submission_origin = 'administrator';
+            }
+        });
+    }
+
     public function season(): BelongsTo
     {
         return $this->belongsTo(Season::class);

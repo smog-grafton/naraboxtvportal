@@ -163,7 +163,7 @@ class CreatorIdentityService
             throw ValidationException::withMessages(['evidence' => ['You cannot upload evidence for another creator.']]);
         }
 
-        $disk = (string) config('creator.evidence_disk', 'local');
+        $disk = (string) config('creator.evidence_disk', 'private');
         $directory = 'creator-evidence/'.$user->id.'/'.$application->id;
         $storedName = Str::uuid()->toString().'.'.strtolower($file->guessExtension() ?: $file->extension() ?: 'bin');
         $path = $file->storeAs($directory, $storedName, $disk);
@@ -424,6 +424,7 @@ class CreatorIdentityService
                     'withdrawals_enabled_at' => $withdrawalsEnabled && $monetizationEnabled ? now() : null,
                 ]
             );
+            app(CreatorProgramService::class)->ensureRevenueShareSubscription($user);
             $this->audit->record('creator.identity_approved', $admin, $user, $application, [], [
                 'profile_type' => $profile::class,
                 'profile_id' => $profile->id,

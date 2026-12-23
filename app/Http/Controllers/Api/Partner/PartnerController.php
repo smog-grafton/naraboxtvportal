@@ -5,16 +5,19 @@ namespace App\Http\Controllers\Api\Partner;
 use App\Http\Controllers\Controller;
 use App\Models\Partner;
 use App\Models\PartnerAttribution;
+use App\Models\PartnerBenefit;
+use App\Models\PartnerBenefitType;
 use App\Models\PartnerCampaign;
 use App\Models\PartnerEarning;
-use App\Models\PartnerBenefitType;
-use App\Models\PartnerBenefit;
 use App\Models\PartnerReferralEvent;
-use App\Models\User;
-use App\Services\PartnerAttributionService;
+use App\Services\FrontendUrlService;
+use App\Services\PartnerAnalyticsService;
 use App\Services\PartnerApplicationService;
+use App\Services\PartnerAttributionService;
+use App\Services\PartnerCommissionPolicy;
 use App\Services\PartnerDiscoveryService;
 use App\Services\PartnerWalletService;
+use App\Services\WithdrawalPolicyService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -25,10 +28,13 @@ class PartnerController extends Controller
     public function __construct(
         private readonly PartnerAttributionService $attributions,
         private readonly PartnerApplicationService $applications,
+        private readonly PartnerAnalyticsService $analyticsService,
         private readonly PartnerDiscoveryService $discovery,
         private readonly PartnerWalletService $wallets,
-    ) {
-    }
+        private readonly WithdrawalPolicyService $policy,
+        private readonly FrontendUrlService $frontendUrls,
+        private readonly PartnerCommissionPolicy $commissionPolicy,
+    ) {}
 
     public function discovery(Request $request): JsonResponse
     {
@@ -81,7 +87,16 @@ class PartnerController extends Controller
                 'referral_code' => $partner->referral_code,
                 'profile_image' => $partner->profile_image,
                 'profile_image_url' => $partner->profileImageUrl(),
+                'bio' => $partner->bio,
             ],
+            'offers' => $partner->benefits()->currentlyActive()
+                ->whereHas('benefitType', fn ($query) => $query->where('globally_enabled', true))
+                ->with('benefitType')->get()
+                ->map(fn (PartnerBenefit $benefit): array => [
+                    'code' => $benefit->benefitType->code,
+                    'name' => $benefit->benefitType->name,
+                    'percentage_bps' => data_get($benefit->resolvedConfiguration(), 'percentage_bps'),
+                ])->values(),
             'campaign' => $campaignRecord ? [
                 'name' => $campaignRecord->name,
                 'slug' => $campaignRecord->slug,
@@ -96,7 +111,10 @@ class PartnerController extends Controller
         $event = $this->attributions->recordVisit($request, $code, is_string($campaign) ? $campaign : null);
 
         return $event
-            ? response()->json(['success' => true])
+            ? response()->json(['success' => true, 'data' => [
+                'anonymous_click_id' => $event->anonymous_click_id,
+                'expires_at' => $event->expires_at?->toIso8601String(),
+            ]])
             : response()->json(['success' => false, 'message' => 'Referral link not found.'], 404);
     }
 
@@ -107,13 +125,12 @@ class PartnerController extends Controller
             'partner_campaign' => ['nullable', 'string', 'max:128'],
             'attribution_method' => ['nullable', 'string', 'max:32'],
             'discovery_source' => ['nullable', 'string', 'max:64'],
+            'partner_click_id' => ['nullable', 'uuid'],
         ]);
-        $attribution = $this->attributions->attribute(
+        $attribution = $this->attributions->attributeFromRequest(
             $request->user(),
-            $validated['partner_referral_code'] ?? null,
-            $validated['partner_campaign'] ?? null,
-            $validated['attribution_method'] ?? 'referral_link',
-            ['discovery_source' => $validated['discovery_source'] ?? null]
+            $request,
+            $validated['attribution_method'] ?? 'referral_link'
         );
 
         if (! $attribution) {
@@ -140,6 +157,15 @@ class PartnerController extends Controller
         $validated = $request->validate([
             'display_name' => ['nullable', 'string', 'max:255'],
             'bio' => ['nullable', 'string', 'max:5000'],
+            'partner_type' => ['nullable', 'string', 'max:60'],
+            'audience_size' => ['nullable', 'string', 'max:60'],
+            'channels' => ['nullable', 'array', 'max:12'],
+            'channels.*' => ['string', 'max:60'],
+            'location' => ['nullable', 'string', 'max:120'],
+            'phone' => ['nullable', 'string', 'max:30'],
+            'plan' => ['nullable', 'string', 'max:2000'],
+            'social_links' => ['nullable', 'array', 'max:8'],
+            'social_links.*' => ['nullable', 'string', 'max:300'],
         ]);
         $partner = $this->applications->apply($request->user(), $validated);
 
@@ -155,22 +181,9 @@ class PartnerController extends Controller
             return $this->notPartner();
         }
 
-        $today = now()->startOfDay();
-        $week = now()->startOfWeek();
-        $month = now()->startOfMonth();
         $earnings = PartnerEarning::query()->where('partner_id', $partner->id);
-        $attributions = PartnerAttribution::query()->where('partner_id', $partner->id);
-        $events = PartnerReferralEvent::query()->where('partner_id', $partner->id);
         $balance = $this->wallets->balances($partner->user);
-        $payingUsers = (clone $earnings)->distinct('user_id')->count('user_id');
-        $referredUsers = (clone $attributions)->count();
-        $commissionEarned = $this->sumCanonicalAmount(clone $earnings, 'partner_amount_minor', 'partner_amount');
-        $revenueGenerated = $this->sumCanonicalAmount(clone $earnings, 'commissionable_amount_minor', 'commissionable_amount');
-        $lifetimeEarnings = $this->sumCanonicalAmount(
-            (clone $earnings)->whereNotIn('status', ['reversed']),
-            'partner_amount_minor',
-            'partner_amount'
-        );
+        $metrics = $this->analyticsService->summary($partner);
         $activeBenefits = $partner->benefits()
             ->currentlyActive()
             ->whereHas('benefitType', fn ($query) => $query->where('globally_enabled', true))
@@ -196,25 +209,10 @@ class PartnerController extends Controller
 
         return response()->json(['success' => true, 'data' => [
             'partner' => $this->formatPartner($partner),
-            'metrics' => [
-                'referred_users' => $referredUsers,
-                'new_users_today' => (clone $attributions)->where('attributed_at', '>=', $today)->count(),
-                'new_users_this_week' => (clone $attributions)->where('attributed_at', '>=', $week)->count(),
-                'new_users_this_month' => (clone $attributions)->where('attributed_at', '>=', $month)->count(),
-                'paying_users' => $payingUsers,
-                'non_paying_users' => max(0, $referredUsers - $payingUsers),
-                'conversion_rate' => $referredUsers > 0 ? round(($payingUsers / $referredUsers) * 100, 2) : 0,
-                'referral_visits' => (clone $events)->where('event_type', 'visit')->count(),
-                'registrations' => (clone $events)->where('event_type', 'registration')->count(),
-                'transactions' => (clone $earnings)->count(),
-                'revenue_generated_minor' => $revenueGenerated,
-                'commission_earned_minor' => $commissionEarned,
-                'lifetime_earnings_minor' => $lifetimeEarnings,
-                'total_paid_minor' => (int) ($balance['paid_minor'] ?? 0),
-                'average_revenue_per_referred_user_minor' => $referredUsers > 0 ? intdiv($revenueGenerated, $referredUsers) : 0,
-                'average_commission_per_paying_user_minor' => $payingUsers > 0 ? intdiv($commissionEarned, $payingUsers) : 0,
-            ],
+            'commission' => $this->commissionPolicy->describe($partner),
+            'metrics' => $metrics,
             'wallet' => $balance,
+            'withdrawal_policy' => $this->policy->publicPolicy('partner'),
             'recent_earnings' => (clone $earnings)->with(['transaction.transactionable', 'campaign'])
                 ->latest('earned_at')->limit(10)->get()->map(fn (PartnerEarning $earning) => $this->formatEarning($earning)),
             'referral_link' => $this->referralLink($partner),
@@ -225,26 +223,11 @@ class PartnerController extends Controller
     public function analytics(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
-        $days = max(7, min(365, (int) $request->query('days', 30)));
-        $from = now()->subDays($days - 1)->startOfDay();
-        $events = PartnerReferralEvent::where('partner_id', $partner->id)->where('occurred_at', '>=', $from)->get();
-        $earnings = PartnerEarning::where('partner_id', $partner->id)->where('earned_at', '>=', $from)->get();
-        $rows = collect(range(0, $days - 1))->map(function (int $offset) use ($from, $events, $earnings): array {
-            $date = $from->copy()->addDays($offset)->toDateString();
-            $dayEvents = $events->filter(fn (PartnerReferralEvent $event) => $event->occurred_at?->toDateString() === $date);
-            $dayEarnings = $earnings->filter(fn (PartnerEarning $earning) => $earning->earned_at?->toDateString() === $date);
-
-            return [
-                'date' => $date,
-                'visits' => $dayEvents->where('event_type', 'visit')->count(),
-                'registrations' => $dayEvents->where('event_type', 'registration')->count(),
-                'transactions' => $dayEarnings->count(),
-                'revenue_generated_minor' => $this->sumCanonicalAmount($dayEarnings, 'commissionable_amount_minor', 'commissionable_amount'),
-                'commission_minor' => $this->sumCanonicalAmount($dayEarnings, 'partner_amount_minor', 'partner_amount'),
-            ];
-        });
+        $rows = $this->analyticsService->daily($partner, (int) $request->query('days', 30));
 
         return response()->json(['success' => true, 'data' => ['days' => $rows]]);
     }
@@ -252,12 +235,16 @@ class PartnerController extends Controller
     public function referrals(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         $paginator = PartnerAttribution::query()->where('partner_id', $partner->id)
             ->with(['campaign', 'user:id,created_at'])
+            ->when($request->query('status') === 'paying', fn ($query) => $query->whereIn('user_id', $this->payingViewers($partner)))
+            ->when($request->query('status') === 'waiting', fn ($query) => $query->whereNotIn('user_id', $this->payingViewers($partner)))
             ->latest('attributed_at')->paginate(min(50, max(1, (int) $request->query('per_page', 20))));
-        $payingIds = PartnerEarning::where('partner_id', $partner->id)->pluck('user_id')->unique()->flip();
+        $payingIds = $this->payingViewers($partner)->pluck('viewer_user_id')->flip();
         $items = $paginator->getCollection()->map(fn (PartnerAttribution $attribution) => [
             'viewer_ref' => 'viewer-'.substr(hash('sha256', $partner->id.':'.$attribution->user_id), 0, 10),
             'registered_at' => $attribution->attributed_at?->toIso8601String(),
@@ -275,10 +262,15 @@ class PartnerController extends Controller
     public function transactions(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         $paginator = PartnerEarning::query()->where('partner_id', $partner->id)
-            ->with(['transaction.transactionable', 'campaign'])->latest('earned_at')
+            ->with(['transaction.transactionable', 'campaign'])
+            ->when(in_array($request->query('status'), ['pending', 'available', 'reversed'], true),
+                fn ($query) => $query->where('status', $request->query('status')))
+            ->latest('earned_at')->latest('id')
             ->paginate(min(50, max(1, (int) $request->query('per_page', 20))));
 
         return response()->json(['success' => true, 'data' => [
@@ -295,7 +287,9 @@ class PartnerController extends Controller
     public function profile(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         return response()->json(['success' => true, 'data' => ['partner' => $this->formatPartner($partner)]]);
     }
@@ -303,7 +297,9 @@ class PartnerController extends Controller
     public function benefits(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         $benefits = PartnerBenefitType::query()
             ->orderBy('name')
@@ -328,7 +324,9 @@ class PartnerController extends Controller
     public function updateBenefit(string $code, Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         $type = PartnerBenefitType::query()->where('code', strtoupper($code))->first();
         if (! $type) {
@@ -378,14 +376,18 @@ class PartnerController extends Controller
     public function updateProfile(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         $validated = $request->validate([
             'display_name' => ['sometimes', 'string', 'max:255'],
             'bio' => ['sometimes', 'nullable', 'string', 'max:5000'],
+            'social_links' => ['sometimes', 'array', 'max:8'],
+            'social_links.*' => ['nullable', 'string', 'max:300'],
             'profile_photo' => ['sometimes', 'file', 'image', 'mimes:jpeg,jpg,png,webp', 'max:5120'],
         ]);
-        $updates = collect($validated)->only(['display_name', 'bio'])->all();
+        $updates = collect($validated)->only(['display_name', 'bio', 'social_links'])->all();
 
         if ($request->hasFile('profile_photo')) {
             $path = $request->file('profile_photo')->store('partners/profile-images', 'public');
@@ -411,57 +413,112 @@ class PartnerController extends Controller
     public function campaigns(Request $request): JsonResponse
     {
         $partner = $this->currentPartner($request);
-        if (! $partner) return $this->notPartner();
-
-        $campaigns = $partner->campaigns()->latest()->get()->map(fn (PartnerCampaign $campaign) => [
-            'id' => $campaign->id,
-            'name' => $campaign->name,
-            'slug' => $campaign->slug,
-            'referral_code' => $campaign->referral_code,
-            'status' => $campaign->status,
-            'commission_bps' => $campaign->commission_bps,
-            'link' => $this->referralLink($partner, $campaign),
-            'visits' => PartnerReferralEvent::where('campaign_id', $campaign->id)->where('event_type', 'visit')->count(),
-            'registrations' => $campaign->attributions()->count(),
-            'transactions' => $campaign->partner->earnings()->where('campaign_id', $campaign->id)->count(),
-        ]);
+        if (! $partner) {
+            return $this->notPartner();
+        }
 
         if ($request->isMethod('post')) {
             $validated = $request->validate([
                 'name' => ['required', 'string', 'max:120'],
                 'slug' => ['nullable', 'string', 'max:80'],
-                'commission_bps' => ['nullable', 'integer', 'min:0', 'max:10000'],
             ]);
-            $slug = Str::slug($validated['slug'] ?? $validated['name']);
-            $code = strtoupper(Str::slug($partner->slug.'-'.$slug, '-'));
-            $suffix = 1;
-            while (PartnerCampaign::where('referral_code', $code)->exists()) {
-                $code = strtoupper(Str::slug($partner->slug.'-'.$slug.'-'.$suffix++, '-'));
+            $base = Str::limit(Str::slug($validated['slug'] ?? $validated['name']), 60, '') ?: 'campaign';
+            $slug = $base;
+            for ($suffix = 2; $partner->campaigns()->where('slug', $slug)->exists(); $suffix++) {
+                $slug = $base.'-'.$suffix;
             }
+            $codeBase = strtoupper(Str::limit($partner->slug.'-'.$slug, 58, ''));
+            $code = $codeBase;
+            for ($suffix = 2; PartnerCampaign::query()->where('referral_code', $code)->exists(); $suffix++) {
+                $code = $codeBase.'-'.$suffix;
+            }
+            // A campaign pays the partner's own rate. Only an admin can give it
+            // a different one.
             $campaign = $partner->campaigns()->create([
                 'name' => $validated['name'],
                 'slug' => $slug,
                 'referral_code' => $code,
-                'commission_bps' => $validated['commission_bps'] ?? null,
                 'status' => 'active',
             ]);
 
-            return response()->json(['success' => true, 'data' => ['campaign' => [
-                'id' => $campaign->id,
-                'name' => $campaign->name,
-                'slug' => $campaign->slug,
-                'referral_code' => $campaign->referral_code,
-                'link' => $this->referralLink($partner, $campaign),
-            ]]], 201);
+            return response()->json(['success' => true, 'data' => [
+                'campaign' => $this->formatCampaign($partner, $campaign),
+            ]], 201);
         }
 
-        return response()->json(['success' => true, 'data' => ['campaigns' => $campaigns]]);
+        $campaigns = $partner->campaigns()->latest()
+            ->withCount([
+                'attributions as registrations',
+                'referralEvents as visits' => fn ($query) => $query->where('event_type', 'visit'),
+            ])->get();
+        $earned = $partner->earnings()->whereNotNull('campaign_id')->whereNotIn('status', ['reversed'])
+            ->selectRaw('campaign_id, COUNT(*) AS payments, SUM(partner_amount_minor) AS commission')
+            ->groupBy('campaign_id')->get()->keyBy('campaign_id');
+
+        return response()->json(['success' => true, 'data' => [
+            'campaigns' => $campaigns->map(fn (PartnerCampaign $campaign): array => $this->formatCampaign(
+                $partner, $campaign, $earned->get($campaign->id)
+            )),
+        ]]);
+    }
+
+    public function updateCampaign(int $id, Request $request): JsonResponse
+    {
+        $partner = $this->currentPartner($request);
+        if (! $partner) {
+            return $this->notPartner();
+        }
+
+        $campaign = $partner->campaigns()->find($id);
+        if (! $campaign) {
+            return response()->json(['success' => false, 'message' => 'Campaign not found.'], 404);
+        }
+
+        $campaign->update($request->validate([
+            'name' => ['sometimes', 'string', 'max:120'],
+            'status' => ['sometimes', 'in:active,paused'],
+        ]));
+
+        return response()->json(['success' => true, 'data' => [
+            'campaign' => $this->formatCampaign($partner, $campaign),
+        ]]);
+    }
+
+    /** @return array<string, mixed> */
+    private function formatCampaign(Partner $partner, PartnerCampaign $campaign, ?object $earned = null): array
+    {
+        return [
+            'id' => $campaign->id,
+            'name' => $campaign->name,
+            'slug' => $campaign->slug,
+            'referral_code' => $campaign->referral_code,
+            'status' => $campaign->status,
+            'rate_bps' => $this->commissionPolicy->campaignRate($partner, $campaign),
+            'link' => $this->referralLink($partner, $campaign),
+            'visits' => (int) ($campaign->visits ?? 0),
+            'registrations' => (int) ($campaign->registrations ?? 0),
+            'transactions' => (int) ($earned->payments ?? 0),
+            'commission_minor' => (int) ($earned->commission ?? 0),
+            'created_at' => $campaign->created_at?->toIso8601String(),
+        ];
+    }
+
+    /** Viewers whose payment has earned this partner a commission. */
+    private function payingViewers(Partner $partner): \Illuminate\Database\Eloquent\Builder
+    {
+        return PartnerEarning::query()->select('viewer_user_id')
+            ->where('partner_id', $partner->id)
+            ->whereNotNull('viewer_user_id')
+            ->whereNotIn('status', ['reversed'])
+            ->distinct();
     }
 
     private function currentPartner(Request $request): ?Partner
     {
         $user = $request->user();
-        if (! $user) return null;
+        if (! $user) {
+            return null;
+        }
 
         $partner = $user->partnerProfile;
 
@@ -484,6 +541,9 @@ class PartnerController extends Controller
             'profile_image_url' => $partner->profileImageUrl(),
             'bio' => $partner->bio,
             'status' => $partner->status,
+            'social_links' => $partner->social_links ?? (object) [],
+            'application_details' => $partner->application_details ?? (object) [],
+            'applied_at' => $partner->created_at?->toIso8601String(),
             'commission_duration_days' => $partner->commission_duration_days,
             'payout_hold_days' => $partner->payout_hold_days,
             'minimum_payout_minor' => $partner->minimum_payout_minor,
@@ -515,7 +575,7 @@ class PartnerController extends Controller
             $path .= '?campaign='.rawurlencode($campaign->referral_code);
         }
 
-        return rtrim((string) config('app.frontend_url', env('FRONTEND_URL', 'https://naraboxtv.com')), '/').$path;
+        return $this->frontendUrls->url($path);
     }
 
     private function formatDiscoveryPartner(Partner $partner): array

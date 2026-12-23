@@ -31,7 +31,7 @@ class PartnerCommissionCalculationTest extends TestCase
         return [
             'UGX 8,500 at 20 percent' => [8500, 20, 1700],
             'UGX 5,500 at 20 percent' => [5500, 20, 1100],
-            'UGX 1,000 at 10 percent' => [1000, 10, 100],
+            'UGX 1,000 at 20 percent' => [1000, 20, 200],
         ];
     }
 }

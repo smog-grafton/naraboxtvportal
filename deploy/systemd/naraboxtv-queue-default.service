@@ -1,0 +1,19 @@
+[Unit]
+Description=NaraBox TV general short jobs worker
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smogcoders
+Group=smogcoders
+WorkingDirectory=/home/smogcoders/web/portal.naraboxtv.com/public_html
+ExecStart=/usr/bin/php8.4 artisan queue:work redis --queue=default --sleep=1 --tries=3 --backoff=15 --memory=256 --timeout=120 --max-time=3600
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=150
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

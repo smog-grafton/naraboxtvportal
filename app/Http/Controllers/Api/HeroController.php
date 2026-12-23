@@ -3,15 +3,16 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\HeroSlide;
+use App\Services\HeroFeedService;
 use App\Models\Movie;
 use App\Models\TVShow;
-use Illuminate\Http\Request;
+use App\Services\Media\PlaybackUrlResolver;
 
 /**
  * @group Hero
  *
- * Homepage carousel slides (each slide is a movie).
+ * Homepage carousel: curated movie and TV show slides (featured for three days),
+ * topped up with the newest and trending titles.
  */
 class HeroController extends Controller
 {
@@ -20,58 +21,35 @@ class HeroController extends Controller
      */
     public function index()
     {
-        $heroSlides = HeroSlide::where('is_active', true)
-            ->with(['media' => function ($query) {
-                $query->with(['genres', 'vj', 'mediaLibrary', 'category']);
-            }])
-            ->orderBy('order')
-            ->get();
+        $with = ['genres', 'vj', 'mediaLibrary', 'category', 'originCountry', 'productionCompanies', 'catalogCollections'];
 
-        // TV shows are still selectable through legacy Movie mirror rows in
-        // HeroSlide. Resolve those mirrors to the canonical TVShow record once,
-        // so every client receives the correct entity id, slug and media type.
-        $seriesSlugs = $heroSlides
-            ->map(fn ($slide) => $slide->media)
-            ->filter(fn ($media) => $media && strtoupper((string) $media->media_type) === 'SERIES')
-            ->pluck('slug')
-            ->filter()
-            ->unique()
-            ->values();
+        // Live curated slides (movies and real TV shows) first; expired or
+        // missing slides are replaced by the newest and trending titles.
+        $entries = app(HeroFeedService::class)->entries(HeroFeedService::SIZE, $with);
+        $freshness = app(\App\Services\Catalog\ShowFreshness::class);
+        $freshness->prime($entries->filter(fn (array $entry) => $entry['content'] instanceof TVShow)->map(fn (array $entry) => $entry['content']->id));
+        $slides = $entries
+            ->map(function (array $entry) use ($freshness) {
+                $media = $entry['content'];
+                $slide = $entry['slide'];
+                $isSeries = $media instanceof TVShow;
 
-        $tvShowsBySlug = TVShow::query()
-            ->where('is_active', true)
-            ->whereIn('slug', $seriesSlugs)
-            ->with(['genres', 'vj', 'mediaLibrary', 'category'])
-            ->get()
-            ->keyBy('slug');
-
-        $slides = $heroSlides
-            ->map(function ($slide) use ($tvShowsBySlug) {
-                $legacyMedia = $slide->media;
-                if (! $legacyMedia || ! $legacyMedia->is_active) {
-                    return null;
-                }
-
-                $isSeries = strtoupper((string) $legacyMedia->media_type) === 'SERIES';
-                $media = $isSeries ? $tvShowsBySlug->get($legacyMedia->slug) : $legacyMedia;
-
-                // A stale series mirror must never be advertised as a movie.
-                // Omitting it is safer than opening a source-less Movie record.
-                if (! $media) {
-                    return null;
-                }
-                
                 // Helper to get full URL for images
                 $getImageUrl = function ($path) {
-                    if (empty($path)) return null;
+                    if (empty($path)) {
+                        return null;
+                    }
                     if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
                         return $path;
                     }
-                    return asset('storage/' . $path);
+
+                    return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
                 };
 
-                return [
-                    'slide_id' => $slide->id,
+                return array_merge([
+                    'slide_id' => $slide?->id,
+                    'hero_source' => $entry['source'],
+                    'featured_until' => $slide?->expires_at?->toIso8601String(),
                     'id' => $media->id,
                     'media_id' => $media->id,
                     'slug' => $media->slug,
@@ -90,10 +68,11 @@ class HeroController extends Controller
                     'genre' => $media->genres->pluck('name')->toArray(),
                     'trendingScore' => $media->trending_score,
                     'accessType' => $media->access_type,
-                    'videoUrl' => $isSeries ? null : app(\App\Support\LegacyCdnUrlResolver::class)->resolve($media->video_url),
+                    'videoUrl' => $isSeries ? null : app(PlaybackUrlResolver::class)->resolve(app(\App\Support\LegacyCdnUrlResolver::class)->resolve($media->video_url)),
                     'priceRent' => $media->price_rent ? (int) $media->price_rent : null,
                     'priceBuy' => $media->price_buy ? (int) $media->price_buy : null,
-                ];
+                    'freshness' => $isSeries ? $freshness->for((int) $media->id) : null,
+                ], app(\App\Services\CatalogMetadataPresenter::class)->for($media));
             })
             ->filter()
             ->values();
@@ -106,11 +85,14 @@ class HeroController extends Controller
     private function formatCreator(Movie|TVShow $movie): ?array
     {
         $getImageUrl = function ($path) {
-            if (empty($path)) return null;
+            if (empty($path)) {
+                return null;
+            }
             if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
                 return $path;
             }
-            return asset('storage/' . $path);
+
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
         if ($movie->mediaLibrary) {
             return [
@@ -130,6 +112,7 @@ class HeroController extends Controller
                 'image' => $getImageUrl($movie->vj->image),
             ];
         }
+
         return null;
     }
 }

@@ -9,7 +9,9 @@ class PartnerReferralEvent extends Model
 {
     protected $fillable = [
         'partner_id', 'campaign_id', 'user_id', 'event_type',
-        'visitor_key', 'referral_code', 'metadata', 'occurred_at',
+        'visitor_key', 'anonymous_click_id', 'ip_hash', 'user_agent_hash',
+        'referral_code', 'metadata', 'occurred_at', 'expires_at',
+        'attribution_status',
     ];
 
     protected function casts(): array
@@ -17,6 +19,7 @@ class PartnerReferralEvent extends Model
         return [
             'metadata' => 'array',
             'occurred_at' => 'datetime',
+            'expires_at' => 'datetime',
         ];
     }
 

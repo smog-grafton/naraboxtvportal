@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\LiveStream;
+use App\Services\Media\PlaybackUrlResolver;
 use Illuminate\Http\Request;
 
 /**
@@ -40,14 +41,14 @@ class LiveStreamController extends Controller
                     'id' => $stream->id,
                     'title' => $stream->title,
                     'description' => $stream->description,
-                    'stream_url' => $stream->stream_url,
+                    'stream_url' => app(PlaybackUrlResolver::class)->resolve($stream->stream_url),
                     'platform' => $stream->platform,
                     'is_live' => $stream->is_live,
                     'is_archived' => $stream->is_archived,
-                    'thumbnail' => $stream->thumbnail ? asset('storage/' . $stream->thumbnail) : null,
+                    'thumbnail' => app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($stream->thumbnail),
                     'viewer_count' => $stream->viewer_count,
                 ];
-            })
+            }),
         ]);
     }
 
@@ -63,13 +64,13 @@ class LiveStreamController extends Controller
                 'id' => $stream->id,
                 'title' => $stream->title,
                 'description' => $stream->description,
-                'stream_url' => $stream->stream_url,
+                'stream_url' => app(PlaybackUrlResolver::class)->resolve($stream->stream_url),
                 'platform' => $stream->platform,
                 'is_live' => $stream->is_live,
                 'is_archived' => $stream->is_archived,
-                'thumbnail' => $stream->thumbnail ? asset('storage/' . $stream->thumbnail) : null,
+                'thumbnail' => app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($stream->thumbnail),
                 'viewer_count' => $stream->viewer_count,
-            ]
+            ],
         ]);
     }
 }

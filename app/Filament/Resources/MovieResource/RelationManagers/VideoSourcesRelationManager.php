@@ -6,12 +6,13 @@ use App\Filament\Resources\Concerns\ManagesContaboVideoSources;
 use App\Filament\Resources\Concerns\ManagesLegacyCdnMigrations;
 use App\Filament\Resources\Concerns\ManagesNbxVideoSources;
 use App\Filament\Resources\Concerns\ManagesTeleObVideoSources;
+use App\Filament\Resources\Concerns\ManagesTelescopeVideoSources;
 use App\Models\VideoSource;
+use App\Services\ContentCreation\TemplateSettings;
 use App\Services\BunnyStreamClientService;
 use App\Services\CdnMediaClientService;
 use App\Services\CdnPlaybackReadinessService;
 use App\Services\CdnUrlDerivationService;
-use App\Services\ContaboObjectStorageService;
 use App\Services\NbxVideoSourceService;
 use Filament\Forms;
 use Filament\Forms\Form;
@@ -27,6 +28,7 @@ class VideoSourcesRelationManager extends RelationManager
     use ManagesLegacyCdnMigrations;
     use ManagesNbxVideoSources;
     use ManagesTeleObVideoSources;
+    use ManagesTelescopeVideoSources;
 
     protected static string $relationship = 'videoSources';
 
@@ -46,16 +48,24 @@ class VideoSourcesRelationManager extends RelationManager
                         'legacy_cdn' => 'Legacy CDN (migrate to NBX)',
                         'nbx-engine' => 'NBX Engine',
                         'tele_ob' => 'Tele-OB (Telegram via NBX)',
+                        'telescope' => 'Telescope — Direct Telegram Import',
+                        'telescope_remote_url' => 'Remote URL — Telebot Import',
                     ])
                     ->required()
                     ->live()
-                    ->default('url'),
+                    ->afterStateUpdated(function ($state, Forms\Set $set) {
+                        if (in_array($state, ['telescope_remote_url', 'telescope'], true)) {
+                            $set('processing.mode', $this->defaultProcessingMode($state));
+                            $set('processing.rf', TemplateSettings::rfForMode($this->defaultProcessingMode($state)) ?? 23);
+                        }
+                    })
+                    ->default(fn (): string => $this->quickSourceDefaults()['type']),
                 Forms\Components\TextInput::make('url')
                     ->label('Video URL')
                     ->url()
                     ->maxLength(2048)
-                    ->visible(fn (Forms\Get $get) => in_array($get('type'), ['url', 'youtube', 'vimeo', 'fetched', 'bunny_stream', 'contabo_object_storage', 'legacy_cdn', 'nbx-engine', 'tele_ob']))
-                    ->required(fn (Forms\Get $get) => in_array($get('type'), ['url', 'youtube', 'vimeo', 'fetched', 'legacy_cdn', 'tele_ob'], true)
+                    ->visible(fn (Forms\Get $get) => in_array($get('type'), ['url', 'youtube', 'vimeo', 'fetched', 'bunny_stream', 'contabo_object_storage', 'legacy_cdn', 'nbx-engine', 'tele_ob', 'telescope', 'telescope_remote_url']))
+                    ->required(fn (Forms\Get $get) => in_array($get('type'), ['url', 'youtube', 'vimeo', 'fetched', 'legacy_cdn', 'tele_ob', 'telescope', 'telescope_remote_url'], true)
                         || ($get('type') === 'nbx-engine' && empty($get('file_path'))))
                     ->helperText(fn (Forms\Get $get) => match ($get('type')) {
                         'fetched' => 'Enter the video URL to fetch and download',
@@ -64,6 +74,8 @@ class VideoSourcesRelationManager extends RelationManager
                         'legacy_cdn' => 'Paste the existing public /media/{asset}/{source}/... URL from the old CDN. Portal will resolve it and send that stored copy to NBX.',
                         'nbx-engine' => 'Paste a remote video URL, or leave empty and upload below. NBX Engine will process it on the CDN VPS.',
                         'tele_ob' => 'Paste a Telegram message URL. NBX asks Teletyde to fetch it, then pulls the signed temporary source and processes it.',
+                        'telescope' => 'Paste a Telegram message URL. Teletyde inspects and prepares the selected playback source, then stores the validated result.',
+                        'telescope_remote_url' => 'Paste a public HTTP/HTTPS video URL. Direct Transfer streams original bytes to object storage; select a processing mode only when needed.',
                         default => 'Enter the video URL',
                     }),
                 Forms\Components\Hidden::make('imported_source_id')
@@ -348,7 +360,7 @@ class VideoSourcesRelationManager extends RelationManager
                         'Play 480p' => 'Play 480p',
                         'hls 480p' => 'hls 480p',
                     ])
-                    ->default('480p')
+                    ->default(fn (): string => $this->quickSourceDefaults()['quality'])
                     ->required(),
                 Forms\Components\Select::make('format')
                     ->label('Format')
@@ -365,24 +377,32 @@ class VideoSourcesRelationManager extends RelationManager
                         'm2ts' => 'm2ts',
                         'm3u8' => 'm3u8',
                     ])
-                    ->default('mp4')
+                    ->default(fn (): string => $this->quickSourceDefaults()['format'])
                     ->required(),
                 $this->storageTargetField()
-                    ->visible(fn (Forms\Get $get): bool => in_array($get('type'), ['contabo_object_storage', 'legacy_cdn', 'nbx-engine', 'tele_ob'], true)),
+                    ->default(fn (): string => $this->quickSourceDefaults()['storage_target'])
+                    ->visible(fn (Forms\Get $get): bool => in_array($get('type'), ['contabo_object_storage', 'legacy_cdn', 'nbx-engine', 'tele_ob', 'telescope', 'telescope_remote_url'], true)),
+                $this->telescopeProcessingSection(),
                 Forms\Components\Section::make('NBX Engine Options')
                     ->schema($this->nbxProcessingFields())
                     ->columns(2)
                     ->visible(fn (Forms\Get $get): bool => in_array($get('type'), ['legacy_cdn', 'nbx-engine', 'tele_ob'], true))
                     ->collapsible(),
+                // Size and duration are measured by the import; no synthetic
+                // placeholders are stored. Hidden for Telescope imports.
                 Forms\Components\TextInput::make('file_size')
                     ->label('File Size (bytes)')
                     ->numeric()
-                    ->default(fn () => config('video_sources.defaults.file_size', 380_000_000))
-                    ->helperText('Default for manual entry; CDN/fetch may overwrite.'),
+                    ->default(null)
+                    ->visible(fn (Forms\Get $get): bool => ! in_array($get('type'), $this->telescopeSourceTypes(), true))
+                    ->helperText('Optional. Leave empty unless you know the real size; imports measure it.'),
                 Forms\Components\TextInput::make('duration_seconds')
                     ->label('Duration (seconds)')
                     ->numeric()
-                    ->default(fn () => config('video_sources.defaults.duration_seconds', 7200)),
+                    ->default(null)
+                    ->visible(fn (Forms\Get $get): bool => ! in_array($get('type'), $this->telescopeSourceTypes(), true)),
+                Forms\Components\Hidden::make('submission_key')
+                    ->default(fn (): string => (string) \Illuminate\Support\Str::uuid()),
                 Forms\Components\Toggle::make('is_primary')
                     ->label('Primary Source')
                     ->helperText('Use this as the main playback source')
@@ -407,6 +427,8 @@ class VideoSourcesRelationManager extends RelationManager
                         'contabo_object_storage' => 'primary',
                         'nbx-engine' => 'info',
                         'tele_ob' => 'primary',
+                        'telescope' => 'success',
+                        'telescope_remote_url' => 'success',
                         'youtube' => 'danger',
                         'vimeo' => 'warning',
                         default => 'gray',
@@ -460,6 +482,20 @@ class VideoSourcesRelationManager extends RelationManager
                         default => $state ?? '—',
                     })
                     ->tooltip('Telegram to Object Storage import status'),
+                Tables\Columns\TextColumn::make('metadata.telescope_status')
+                    ->label('Telescope')
+                    ->badge()
+                    ->placeholder('—')
+                    ->description(fn (VideoSource $record): ?string => $this->telescopeProgressDescription($record))
+                    ->formatStateUsing(fn (?string $state): string => $state === 'ready' ? 'Completed' : ucfirst(str_replace('_', ' ', $state ?? '—')))
+                    ->color(fn (?string $state): string => match ($state) {
+                        'ready' => 'success',
+                        'failed', 'cancelled' => 'danger',
+                        'transferring', 'streaming', 'downloading', 'inspecting', 'preparing_mp4', 'converting_audio', 'optimizing_video', 'validating', 'uploading', 'verifying' => 'info',
+                        'callback_pending' => 'warning',
+                        default => 'gray',
+                    }),
+                ...$this->telescopeResultColumns(),
                 Tables\Columns\TextColumn::make('metadata.creator_ref')
                     ->label('Creator')
                     ->placeholder('—')
@@ -485,6 +521,8 @@ class VideoSourcesRelationManager extends RelationManager
                         'legacy_cdn' => 'Legacy CDN',
                         'nbx-engine' => 'NBX Engine',
                         'tele_ob' => 'Tele-OB',
+                        'telescope' => 'Telescope',
+                        'telescope_remote_url' => 'Remote URL — Telebot',
                     ]),
             ])
             ->headerActions([
@@ -581,6 +619,7 @@ class VideoSourcesRelationManager extends RelationManager
                 Tables\Actions\EditAction::make()
                     ->fillForm(function (VideoSource $record): array {
                         $data = $record->toArray();
+                        $data['is_active'] = (bool) ($record->metadata['requested_active'] ?? $record->is_active);
                         $qualityOptions = ['480p', '720p', '1080p', '4K', 'Play 480p', 'hls 480p'];
                         if (! in_array((string) ($data['quality'] ?? ''), $qualityOptions, true)) {
                             $data['quality_other'] = $data['quality'] ?? '';
@@ -598,6 +637,12 @@ class VideoSourcesRelationManager extends RelationManager
                             // storage target rather than "auto" unless overridden.
                             $data['nbx_storage_target'] = $record->storage_target_key ?: 'auto';
                         }
+                        if (in_array($record->type, ['telescope', 'telescope_remote_url'], true)) {
+                            $data['url'] = (string) data_get($record->metadata, $record->type === 'telescope_remote_url' ? 'remote_url' : 'telegram_url', $record->url);
+                            $data['processing'] = (array) data_get($record->metadata, 'processing', ['mode' => 'keep_original']);
+                            $data['is_active'] = (bool) data_get($record->metadata, 'requested_active', $record->is_active);
+                            $data['is_primary'] = (bool) data_get($record->metadata, 'requested_primary', $record->is_primary);
+                        }
 
                         return $data;
                     })
@@ -605,6 +650,7 @@ class VideoSourcesRelationManager extends RelationManager
                         return $this->createOrUpdateSource($record, $data);
                     }),
                 ...$this->nbxTableActions(),
+                ...$this->telescopeTableActions(),
                 Tables\Actions\DeleteAction::make(),
             ])
             ->bulkActions([
@@ -715,6 +761,10 @@ class VideoSourcesRelationManager extends RelationManager
                     'format' => (string) ($data['format'] ?? $existing->format ?? 'auto'),
                     'is_primary' => (bool) ($data['is_primary'] ?? $existing->is_primary),
                     'is_active' => (bool) ($data['is_active'] ?? $existing->is_active),
+                    'metadata' => array_merge((array) $existing->metadata, [
+                        'requested_active' => (bool) ($data['is_active'] ?? $existing->is_active),
+                        'desired_is_active' => (bool) ($data['is_active'] ?? $existing->is_active),
+                    ]),
                 ]);
 
                 return $this->syncPlaybackReadiness($existing->fresh());
@@ -747,6 +797,14 @@ class VideoSourcesRelationManager extends RelationManager
 
         if ($sourceType === 'tele_ob') {
             return $this->createOrUpdateTeleObVideoSource($record, $data, 'movie');
+        }
+
+        if ($sourceType === 'telescope') {
+            return $this->createOrUpdateTelescopeVideoSource($record, $data, 'movie');
+        }
+
+        if ($sourceType === 'telescope_remote_url') {
+            return $this->createOrUpdateTelescopeVideoSource($record, $data, 'movie');
         }
 
         if ($sourceType === 'local') {
@@ -797,6 +855,13 @@ class VideoSourcesRelationManager extends RelationManager
             }
         }
 
+        if (in_array($sourceType, ['url', 'fetched'], true) && \App\Support\Media\TelegramMessageLink::looksLikeTelegram((string) ($data['url'] ?? ''))) {
+            // A Telegram message link is never a playable public URL.
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'mountedTableActionsData.0.url' => 'This is a Telegram link. Choose “Telescope — Direct Telegram Import” for Telegram messages.',
+            ]);
+        }
+
         $payload = [
             'type' => $sourceType,
             'url' => $data['url'] ?? null,
@@ -807,7 +872,9 @@ class VideoSourcesRelationManager extends RelationManager
             'duration_seconds' => $data['duration_seconds'] ?? null,
             'is_primary' => (bool) ($data['is_primary'] ?? false),
             'is_active' => (bool) ($data['is_active'] ?? true),
-            'metadata' => $data['metadata'] ?? null,
+            'metadata' => array_merge((array) $record?->metadata, (array) ($data['metadata'] ?? []), [
+                'requested_active' => (bool) ($data['is_active'] ?? true),
+            ]),
         ];
 
         if ($record) {
@@ -882,6 +949,7 @@ class VideoSourcesRelationManager extends RelationManager
 
         $metadata = array_merge((array) ($data['metadata'] ?? []), [
             'provider' => 'bunny_stream',
+            'requested_active' => (bool) ($data['is_active'] ?? true),
             'fetch_status' => $videoId !== '' ? 'completed' : 'queued',
             'fetch_mode' => $sourceMode,
             'last_message' => $videoId !== ''
@@ -924,10 +992,10 @@ class VideoSourcesRelationManager extends RelationManager
         if ($record) {
             $record->update($payload);
 
-            return $record->fresh();
+            return $this->syncPlaybackReadiness($record->fresh());
         }
 
-        return $this->getOwnerRecord()->videoSources()->create($payload);
+        return $this->syncPlaybackReadiness($this->getOwnerRecord()->videoSources()->create($payload));
     }
 
     private function syncPlaybackReadiness(VideoSource $source): VideoSource
@@ -936,6 +1004,12 @@ class VideoSourcesRelationManager extends RelationManager
 
         try {
             app(CdnPlaybackReadinessService::class)->syncForSourceable($owner, true, true);
+            $source->refresh();
+            if ($owner->publication_status === 'awaiting_source' && $source->is_active
+                && in_array($source->type, ['url', 'fetched', 'local', 'bunny_stream', 'contabo_object_storage'], true)
+                && ! app(\App\Services\ContentAutoActivationService::class)->playable($source)) {
+                app(\App\Services\MediaSourceHealthChecker::class)->check($source);
+            }
         } catch (\Throwable $exception) {
             report($exception);
         }

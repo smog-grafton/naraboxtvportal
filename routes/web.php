@@ -5,6 +5,9 @@ use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Response;
 use App\Http\Controllers\SeoController;
 
+Route::get('/admin/media-preview', \App\Http\Controllers\AdminMediaPreviewController::class)
+    ->middleware(['auth', 'signed'])->name('admin.media-preview');
+
 Route::get('/', function () {
     return view('welcome');
 });

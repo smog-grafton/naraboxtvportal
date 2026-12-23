@@ -9,6 +9,7 @@ use App\Models\PaymentTransaction;
 use App\Models\SubscriptionPlan;
 use App\Models\TVShow;
 use App\Services\FlutterwaveService;
+use App\Services\FrontendUrlService;
 use App\Services\PaymentApprovalService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -24,9 +25,12 @@ class FlutterwaveController extends Controller
 {
     private FlutterwaveService $flutterwaveService;
 
-    public function __construct(FlutterwaveService $flutterwaveService)
+    private FrontendUrlService $frontendUrls;
+
+    public function __construct(FlutterwaveService $flutterwaveService, FrontendUrlService $frontendUrls)
     {
         $this->flutterwaveService = $flutterwaveService;
+        $this->frontendUrls = $frontendUrls;
     }
 
     /**
@@ -104,8 +108,7 @@ class FlutterwaveController extends Controller
         $amount = (float) $transaction->amount;
 
         // Prepare Flutterwave payload
-        $frontendUrl = config('app.frontend_url', env('FRONTEND_URL', 'http://localhost:3000'));
-        $redirectUrl = rtrim($frontendUrl, '/').'/payment/callback?tx_ref='.urlencode($txRef);
+        $redirectUrl = $this->frontendUrls->url('/payment/callback', ['tx_ref' => $txRef]);
 
         // Format phone number for Mobile Money Uganda (required format: 256XXXXXXXXX)
         $phoneNumber = $user->phone;
@@ -480,8 +483,7 @@ class FlutterwaveController extends Controller
         if (str_starts_with($returnUrl, '/') && ! str_starts_with($returnUrl, '//')) {
             return $returnUrl;
         }
-        $frontendUrl = config('app.frontend_url', env('FRONTEND_URL', 'http://localhost:3000'));
-        $frontendHost = parse_url($frontendUrl, PHP_URL_HOST);
+        $frontendHost = $this->frontendUrls->host();
         $parsed = parse_url($returnUrl);
         $host = $parsed['host'] ?? null;
         if ($host && strtolower($host) === strtolower($frontendHost)) {

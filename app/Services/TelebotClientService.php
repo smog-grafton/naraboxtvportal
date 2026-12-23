@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Services\Media\TelegramProcessingProfile;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
@@ -89,6 +90,42 @@ class TelebotClientService
             'storage_target' => $storageTarget,
             'metadata' => $metadata,
             'processing' => \App\Services\Media\TelegramProcessingProfile::normalize($processing),
+        ]);
+
+        $data = is_array($result['data'] ?? null) ? $result['data'] : [];
+        $jobId = (string) ($data['job_id'] ?? '');
+
+        if (! ($result['ok'] ?? false)) {
+            return $result + ['job_id' => null];
+        }
+
+        if ($jobId === '') {
+            return array_merge($result, ['ok' => false, 'job_id' => null, 'error' => 'Teletyde accepted the request but did not return a job ID.']);
+        }
+
+        return $result + ['job_id' => $jobId];
+    }
+
+    /**
+     * Queue a public HTTP(S) media acquisition on Teletyde's durable queue.
+     * Credentials remain worker-side; Portal sends only the logical target.
+     *
+     * @return array{ok: bool, job_id?: string|null, data?: array|null, error?: string|null, status_code?: int|null}
+     */
+    public function createRemoteUrlTelescopeJob(
+        string $remoteUrl,
+        int $portalSourceId,
+        string $storageTarget = 'auto',
+        array $metadata = [],
+        array $processing = [],
+    ): array {
+        $result = $this->request('post', '/api/worker/telescope/jobs', [
+            'source_type' => 'remote_url',
+            'url' => $remoteUrl,
+            'portal_source_id' => $portalSourceId,
+            'storage_target' => $storageTarget,
+            'metadata' => $metadata,
+            'processing' => TelegramProcessingProfile::normalize($processing),
         ]);
 
         $data = is_array($result['data'] ?? null) ? $result['data'] : [];

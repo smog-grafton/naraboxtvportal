@@ -7,8 +7,8 @@ use App\Models\MediaLibrary;
 use App\Models\User;
 use App\Models\VJ;
 use App\Services\CreatorAccessService;
+use App\Services\Media\PlaybackUrlResolver;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Support\Facades\Storage;
 
 abstract class CreatorBaseController extends Controller
 {
@@ -23,11 +23,10 @@ abstract class CreatorBaseController extends Controller
         if (str_starts_with($value, 'http://') || str_starts_with($value, 'https://')) {
             return $value;
         }
-        if (Storage::disk('public')->exists($value)) {
-            return url(Storage::disk('public')->url($value));
-        }
-        return $value;
+
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($value);
     }
+
     /**
      * Resolve the VJ profile for a VJ creator user.
      */
@@ -68,6 +67,9 @@ abstract class CreatorBaseController extends Controller
         $vjId = $this->resolveVjProfile($user)?->id;
         $libraryId = $this->resolveMediaLibraryProfile($user)?->id;
 
+        // Drafts the creator removed.
+        $query->where(fn ($kept) => $kept->whereNull('publication_status')->orWhere('publication_status', '!=', 'archived'));
+
         return $query->where(function ($owner) use ($user, $vjId, $libraryId) {
             $owner->where('submitted_by', $user->id);
             if ($vjId) {
@@ -92,6 +94,9 @@ abstract class CreatorBaseController extends Controller
 
         $vjId = $this->resolveVjProfile($user)?->id;
         $libraryId = $this->resolveMediaLibraryProfile($user)?->id;
+
+        // Drafts the creator removed.
+        $query->where(fn ($kept) => $kept->whereNull('publication_status')->orWhere('publication_status', '!=', 'archived'));
 
         return $query->where(function ($owner) use ($user, $vjId, $libraryId) {
             $owner->where('submitted_by', $user->id);
@@ -126,6 +131,11 @@ abstract class CreatorBaseController extends Controller
             'trailer_url' => $movie->trailer_url,
             'thumbnail' => $this->resolveMediaUrl($movie->thumbnail),
             'backdrop' => $this->resolveMediaUrl($movie->backdrop),
+            'logo' => $this->resolveMediaUrl($movie->logo),
+            'origin_country_code' => $movie->origin_country_code,
+            'production_country_codes' => $movie->production_country_codes ?? [],
+            'catalog_collection_ids' => $movie->relationLoaded('catalogCollections') ? $movie->catalogCollections->modelKeys() : [],
+            'production_company_ids' => $movie->relationLoaded('productionCompanies') ? $movie->productionCompanies->modelKeys() : [],
             'rating' => $movie->rating,
             'release_date' => $movie->release_date?->format('Y-m-d'),
             'duration' => $movie->duration,
@@ -162,7 +172,7 @@ abstract class CreatorBaseController extends Controller
             'scheduled_for' => $movie->scheduled_for?->toIso8601String(),
             'ownership_declaration_accepted' => (bool) $movie->ownership_declaration_accepted_at,
             'genres' => $movie->relationLoaded('genres')
-                ? $movie->genres->map(fn($g) => ['id' => $g->id, 'name' => $g->name])
+                ? $movie->genres->map(fn ($g) => ['id' => $g->id, 'name' => $g->name])
                 : [],
             'actors' => $movie->relationLoaded('actors')
                 ? $movie->actors->map(fn ($actor) => [
@@ -203,7 +213,7 @@ abstract class CreatorBaseController extends Controller
         ];
 
         if ($withSources) {
-            $data['sources'] = $movie->videoSources->map(fn($s) => $this->formatVideoSource($s));
+            $data['sources'] = $movie->videoSources->map(fn ($s) => $this->formatVideoSource($s));
         }
 
         return $data;
@@ -223,6 +233,11 @@ abstract class CreatorBaseController extends Controller
             'trailer_url' => $show->trailer_url,
             'thumbnail' => $this->resolveMediaUrl($show->thumbnail),
             'backdrop' => $this->resolveMediaUrl($show->backdrop),
+            'logo' => $this->resolveMediaUrl($show->logo),
+            'origin_country_code' => $show->origin_country_code,
+            'production_country_codes' => $show->production_country_codes ?? [],
+            'catalog_collection_ids' => $show->relationLoaded('catalogCollections') ? $show->catalogCollections->modelKeys() : [],
+            'production_company_ids' => $show->relationLoaded('productionCompanies') ? $show->productionCompanies->modelKeys() : [],
             'rating' => $show->rating,
             'release_date' => $show->release_date?->format('Y-m-d'),
             'certificate' => $show->certificate,
@@ -262,7 +277,7 @@ abstract class CreatorBaseController extends Controller
             'number_of_seasons' => $show->number_of_seasons,
             'number_of_episodes' => $show->number_of_episodes,
             'genres' => $show->relationLoaded('genres')
-                ? $show->genres->map(fn($g) => ['id' => $g->id, 'name' => $g->name])
+                ? $show->genres->map(fn ($g) => ['id' => $g->id, 'name' => $g->name])
                 : [],
             'actors' => $show->relationLoaded('actors')
                 ? $show->actors->map(fn ($actor) => [
@@ -302,6 +317,32 @@ abstract class CreatorBaseController extends Controller
         ];
     }
 
+    protected function formatEpisode(\App\Models\Episode $episode): array
+    {
+        return [
+            'id' => $episode->id,
+            'episode_number' => $episode->number,
+            'title' => $episode->title,
+            'description' => $episode->description,
+            'duration' => $episode->duration,
+            'thumbnail' => $this->resolveMediaUrl($episode->thumbnail),
+            'release_date' => $episode->release_date?->format('Y-m-d'),
+            'translation_language' => $episode->translation_language,
+            'short_description' => $episode->short_description,
+            'tags' => $episode->tags ?? [],
+            'download_enabled' => (bool) $episode->download_enabled,
+            'is_active' => (bool) $episode->is_active,
+            'processing_status' => $episode->processing_status ?? 'not_started',
+            'editorial_status' => $episode->editorial_status ?? 'not_submitted',
+            'publication_status' => $episode->publication_status ?? 'draft',
+            'monetization_status' => $episode->monetization_status ?? 'disabled',
+            'sources_count' => $episode->relationLoaded('videoSources') ? $episode->videoSources->count() : $episode->videoSources()->count(),
+            'sources' => $episode->relationLoaded('videoSources')
+                ? $episode->videoSources->map(fn ($source) => $this->formatVideoSource($source))
+                : [],
+        ];
+    }
+
     protected function formatVideoSource(\App\Models\VideoSource $source): array
     {
         $metadata = $source->metadata ?? [];
@@ -312,7 +353,7 @@ abstract class CreatorBaseController extends Controller
         return [
             'id' => $source->id,
             'type' => $source->type,
-            'url' => $source->url,
+            'url' => app(PlaybackUrlResolver::class)->resolve($source->url),
             'quality' => $source->quality,
             'format' => $source->format,
             'file_size' => $source->file_size,
@@ -321,13 +362,13 @@ abstract class CreatorBaseController extends Controller
             'cdn_asset_id' => $metadata['cdn_asset_id'] ?? null,
             'cdn_source_id' => $metadata['cdn_source_id'] ?? null,
             'cdn_status' => $metadata['cdn_status'] ?? null,
-            'fetch_status' => $metadata['fetch_status'] ?? null,
-            'telegram_status' => $metadata['telegram_status'] ?? null,
-            'telebot_job_id' => $metadata['telebot_job_id'] ?? null,
-            'telebot_status' => $metadata['telebot_status'] ?? null,
-            'telebot_progress' => $metadata['telebot_progress'] ?? null,
+            'fetch_status' => $metadata['fetch_status'] ?? $metadata['telescope_status'] ?? null,
+            'telegram_status' => $metadata['telegram_status'] ?? $metadata['telescope_status'] ?? null,
+            'telebot_job_id' => $metadata['telebot_job_id'] ?? $metadata['telescope_job_id'] ?? $source->processing_job_id,
+            'telebot_status' => $metadata['telebot_status'] ?? $metadata['telescope_status'] ?? null,
+            'telebot_progress' => $metadata['telebot_progress'] ?? $metadata['telescope_progress'] ?? null,
             'object_key' => $metadata['object_key'] ?? null,
-            'public_url' => $metadata['public_url'] ?? null,
+            'public_url' => app(PlaybackUrlResolver::class)->resolve($metadata['public_url'] ?? null),
             'storage_target_key' => $targetKey,
             'storage_target_label' => $target['label'] ?? $targetKey,
             'storage_provider' => $target['provider'] ?? null,
@@ -336,8 +377,8 @@ abstract class CreatorBaseController extends Controller
             'storage_public_url' => $target['public_url'] ?? null,
             'last_message' => $metadata['last_message'] ?? null,
             'source_role' => $metadata['source_role'] ?? null,
-            'processing_stage' => $metadata['processing_stage'] ?? $metadata['cdn_status'] ?? $metadata['fetch_status'] ?? null,
-            'progress_percent' => $metadata['progress_percent'] ?? $metadata['progress'] ?? $metadata['telebot_progress'] ?? null,
+            'processing_stage' => $metadata['processing_stage'] ?? $metadata['stage'] ?? $metadata['cdn_status'] ?? $metadata['fetch_status'] ?? $metadata['telescope_status'] ?? null,
+            'progress_percent' => $metadata['progress_percent'] ?? $metadata['progress'] ?? $metadata['telebot_progress'] ?? $metadata['telescope_progress'] ?? null,
             'output_format' => $metadata['output_format'] ?? $source->format,
             'final_file_size' => $metadata['final_file_size'] ?? $source->file_size,
             'storage_saved_bytes' => $metadata['storage_saved_bytes'] ?? null,

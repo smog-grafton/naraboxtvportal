@@ -9,6 +9,7 @@ use Illuminate\Validation\Rule;
 final class TelegramProcessingProfile
 {
     public const MODES = [
+        'direct_transfer' => 'Direct Transfer — Fastest',
         'auto' => 'Auto — Recommended',
         'fast_mp4' => 'Fast MP4 Conversion',
         '720p_balanced' => '720p Balanced',
@@ -28,6 +29,7 @@ final class TelegramProcessingProfile
     public static function description(string $mode): string
     {
         return match ($mode) {
+            'direct_transfer' => 'Streams original remote URL bytes directly to object storage. It does not invoke FFmpeg, remux, or reduce quality.',
             'fast_mp4' => 'Quickly prepares MP4 by preserving compatible video and audio. This usually preserves file size; incompatible video still needs conversion for playback.',
             '720p_balanced' => 'Up to 720p with RF 23 by default, preserving more fine detail. Aspect ratio and lower frame rates are preserved.',
             '720p_compact' => 'Up to 720p with RF 26 by default for smaller files and reasonable movie quality.',
@@ -47,7 +49,7 @@ final class TelegramProcessingProfile
     public static function normalize(array $input = []): array
     {
         $validated = Validator::make(['processing' => $input], [
-            'processing' => ['array:mode,target_height,rf,max_frame_rate,fast_start,encoder_preset,require_compatible,audio_stream_index'],
+            'processing' => ['array:mode,target_height,rf,max_frame_rate,fast_start,encoder_preset,require_compatible,audio_stream_index,ignore_dimensions'],
             'processing.mode' => ['sometimes', 'required', Rule::in(array_keys(self::MODES))],
             'processing.target_height' => ['sometimes', 'nullable', 'integer', Rule::in(self::HEIGHTS)],
             'processing.rf' => ['sometimes', 'integer', 'between:18,30'],
@@ -56,6 +58,7 @@ final class TelegramProcessingProfile
             'processing.encoder_preset' => ['sometimes', Rule::in(self::PRESETS)],
             'processing.require_compatible' => ['sometimes', 'boolean'],
             'processing.audio_stream_index' => ['sometimes', 'nullable', 'integer', 'between:0,255'],
+            'processing.ignore_dimensions' => ['sometimes', 'boolean'],
         ])->validate()['processing'];
 
         $mode = (string) ($validated['mode'] ?? 'auto');
@@ -71,17 +74,33 @@ final class TelegramProcessingProfile
             default => 23,
         };
 
+        $frameRate = match (true) {
+            $mode === 'custom' => isset($validated['max_frame_rate']) ? (int) $validated['max_frame_rate'] : null,
+            self::compresses($mode) => min(
+                30,
+                isset($validated['max_frame_rate']) ? (int) $validated['max_frame_rate'] : 30,
+            ),
+            default => null,
+        };
+        $fastStart = match (true) {
+            $mode === 'keep_original' || $mode === 'direct_transfer' => false,
+            $mode === 'custom' || self::compresses($mode) => (bool) ($validated['fast_start'] ?? true),
+            default => true,
+        };
+
         return [
             'mode' => $mode,
             'target_height' => $height,
             'rf' => self::compresses($mode) ? (int) ($validated['rf'] ?? $defaultRf) : 23,
-            'max_frame_rate' => $mode === 'custom'
-                ? (isset($validated['max_frame_rate']) ? (int) $validated['max_frame_rate'] : null)
-                : (self::compresses($mode) ? 30 : null),
-            'fast_start' => $mode === 'keep_original' ? false : ($mode === 'custom' ? (bool) ($validated['fast_start'] ?? true) : true),
+            'max_frame_rate' => $frameRate,
+            'fast_start' => $fastStart,
             'encoder_preset' => $validated['encoder_preset'] ?? 'veryfast',
-            'require_compatible' => $mode !== 'keep_original',
+            'require_compatible' => ! in_array($mode, ['keep_original', 'direct_transfer'], true),
             'audio_stream_index' => isset($validated['audio_stream_index']) ? (int) $validated['audio_stream_index'] : null,
+            // A narrow escape hatch for sources whose Telegram/container display
+            // metadata disagrees with their decoded frame dimensions. Teletyde
+            // still validates the encoded MP4, duration, streams and codec.
+            'ignore_dimensions' => (bool) ($validated['ignore_dimensions'] ?? false),
         ];
     }
 }

@@ -3,6 +3,7 @@
 namespace App\Mail;
 
 use App\Models\EmailTemplate;
+use App\Models\SmtpSetting;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
@@ -14,7 +15,9 @@ class DynamicMail extends Mailable
     use Queueable, SerializesModels;
 
     protected string $emailSubject;
+
     protected string $emailBody;
+
     protected array $emailData;
 
     /**
@@ -23,8 +26,8 @@ class DynamicMail extends Mailable
     public function __construct(string $templateName, array $data = [])
     {
         $template = EmailTemplate::getByName($templateName);
-        
-        if (!$template) {
+
+        if (! $template) {
             throw new \Exception("Email template '{$templateName}' not found");
         }
 
@@ -32,6 +35,19 @@ class DynamicMail extends Mailable
         $this->emailSubject = $rendered['subject'];
         $this->emailBody = $rendered['body'];
         $this->emailData = $data;
+    }
+
+    /**
+     * Apply the database-backed SMTP settings when a queued mailable is
+     * actually handled by a worker, rather than only when it is queued.
+     */
+    public function send($mailer)
+    {
+        if ($smtpSettings = SmtpSetting::getActive()) {
+            $smtpSettings->applyToConfig();
+        }
+
+        return parent::send($mailer);
     }
 
     /**

@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Models\CommunicationLog;
 use App\Models\ContentRequest;
 use App\Models\MediaPlaybackReport;
@@ -10,6 +11,8 @@ use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class CommunicationOverviewWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 2;
 
     protected function getStats(): array

@@ -29,6 +29,9 @@ return [
         'enabled' => env('NEW_ACCOUNT_PAYMENT_PROTECTION_ENABLED', true),
         'window_minutes' => (int) env('NEW_ACCOUNT_PAYMENT_WINDOW_MINUTES', 30),
         'max_attempts' => (int) env('NEW_ACCOUNT_PAYMENT_MAX_ATTEMPTS', 3),
+        // Ordinary retries are cooled down; permanent restrictions still obey
+        // RuntimeSecuritySettings::automatic_payment_restriction_enabled.
+        'cooldown_seconds' => (int) env('NEW_ACCOUNT_PAYMENT_COOLDOWN_SECONDS', 300),
     ],
     'lock_seconds' => (int) env('PAYMENT_SECURITY_LOCK_SECONDS', 30),
 ];

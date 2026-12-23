@@ -27,7 +27,7 @@ class TeletydeStorageEventController extends Controller
             'event_type' => ['required', 'string', 'in:accepted,started,progress,ready,failed,cancelled'],
             'job_id' => ['required', 'string', 'max:64'],
             'portal_source_id' => ['required', 'integer', 'min:1'],
-            'status' => ['required', Rule::in(['submitting', 'queued', 'waiting_for_slot', 'waiting_for_space', 'resolving', 'transferring', 'downloading', 'probing', 'inspecting', 'processing', 'preparing_mp4', 'converting_audio', 'optimizing_video', 'validating', 'uploading', 'verifying', 'callback_pending', 'ready', 'failed', 'cancelled'])],
+            'status' => ['required', Rule::in(['submitting', 'queued', 'waiting_for_slot', 'waiting_for_process', 'waiting_for_space', 'resolving', 'transferring', 'streaming', 'downloading', 'probing', 'inspecting', 'waiting_for_media', 'processing', 'preparing_mp4', 'converting_audio', 'optimizing_video', 'validating', 'waiting_for_upload', 'uploading', 'verifying', 'callback_pending', 'retrying', 'ready', 'failed', 'cancelled'])],
             'progress' => ['required', 'integer', 'min:0', 'max:100'],
             'attempt' => ['sometimes', 'integer', 'min:0'],
             'stage' => ['nullable', 'string', 'max:64'],
@@ -39,13 +39,13 @@ class TeletydeStorageEventController extends Controller
             'eta_seconds' => ['nullable', 'numeric', 'min:0'],
             'processing' => ['nullable', 'array'],
             'processing_result' => ['nullable', 'array'],
-            'processing_result.method' => ['nullable', Rule::in(['passthrough', 'faststart', 'remux', 'audio_transcode', 'video_transcode', 'full_transcode'])],
+            'processing_result.method' => ['nullable', Rule::in(['direct_transfer', 'passthrough', 'faststart', 'remux', 'audio_transcode', 'video_transcode', 'full_transcode'])],
             'processing_result.source_size' => ['nullable', 'integer', 'min:1'],
             'processing_result.output_size' => ['nullable', 'integer', 'min:1'],
             'processing_result.output_probe' => ['nullable', 'array'],
             'processing_result.validation' => ['nullable', 'array'],
             'metrics' => ['nullable', 'array'],
-            'metrics.method' => ['nullable', Rule::in(['passthrough', 'faststart', 'remux', 'audio_transcode', 'video_transcode', 'full_transcode'])],
+            'metrics.method' => ['nullable', Rule::in(['direct_transfer', 'passthrough', 'faststart', 'remux', 'audio_transcode', 'video_transcode', 'full_transcode'])],
             'metrics.profile' => ['nullable', Rule::in(array_keys(\App\Services\Media\TelegramProcessingProfile::MODES))],
             'metrics.source_size' => ['nullable', 'integer', 'min:1'],
             'metrics.output_size' => ['nullable', 'integer', 'min:1'],
@@ -74,7 +74,7 @@ class TeletydeStorageEventController extends Controller
 
         $processed = DB::transaction(function () use ($validated, $telescope): bool {
             $source = VideoSource::query()->lockForUpdate()->findOrFail((int) $validated['portal_source_id']);
-            abort_unless($source->type === 'telescope', 409, 'Target video source is not a Telescope source.');
+            abort_unless(in_array($source->type, ['telescope', 'telescope_remote_url'], true), 409, 'Target video source is not a Telescope source.');
 
             $knownJobId = (string) ($source->processing_job_id ?: data_get($source->metadata, 'telescope_job_id'));
             abort_if($knownJobId !== '' && $knownJobId !== (string) $validated['job_id'], 409, 'Telescope job ID mismatch.');

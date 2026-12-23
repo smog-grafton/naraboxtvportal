@@ -57,6 +57,13 @@ class VideoSource extends Model
         ];
     }
 
+    public function activationRequested(): bool
+    {
+        return (bool) ($this->metadata['parent_requested_active'] ?? true)
+            && (bool) ($this->metadata['requested_active'] ?? true)
+            && (bool) ($this->metadata['desired_is_active'] ?? true);
+    }
+
     protected static function boot()
     {
         parent::boot();
@@ -68,8 +75,17 @@ class VideoSource extends Model
         });
 
         static::updated(function ($videoSource) {
+            $videoSource->forgetReplacedDownloadSource();
             $videoSource->syncToDownloadSource();
             app(\App\Services\VideoSourceDerivationService::class)->ensureDerivedSourcesForCdnUrl($videoSource);
+        });
+
+        static::saved(function (VideoSource $source): void {
+            if ($source->wasRecentlyCreated || $source->wasChanged([
+                'is_active', 'health_status', 'verified_at', 'url', 'file_path', 'metadata',
+            ])) {
+                app(\App\Services\ContentAutoActivationService::class)->sourceChanged($source);
+            }
         });
 
         // Delete corresponding download source when video source is deleted
@@ -185,26 +201,87 @@ class VideoSource extends Model
     }
 
     /**
-     * Delete corresponding download source
+     * Delete the download link that belongs to this video source.
+     *
+     * A source with no URL/file identity (for example a Telescope import that
+     * is still pending) owns no link, so nothing is deleted; previously the
+     * empty filter removed every link of that type for the title. A link is
+     * also kept while another active source of the same title still serves it.
      */
     public function deleteDownloadSource()
     {
-        $downloadableType = $this->sourceable_type;
-        $downloadableId = $this->sourceable_id;
+        $identity = $this->downloadIdentity();
+        if ($identity === null) {
+            return;
+        }
 
-        DownloadSource::where('downloadable_type', $downloadableType)
-            ->where('downloadable_id', $downloadableId)
+        if (! isset($identity['bunny_stream']) && $this->siblingServesDownloadIdentity($identity)) {
+            return;
+        }
+
+        DownloadSource::where('downloadable_type', $this->sourceable_type)
+            ->where('downloadable_id', $this->sourceable_id)
             ->where('type', $this->type)
-            ->where(function ($query) {
-                if ($this->type === 'bunny_stream') {
-                    $query->where('type', 'bunny_stream');
-                } elseif ($this->usesDownloadUrlColumn() && $this->downloadableUrl()) {
-                    $query->where('url', $this->downloadableUrl());
-                } elseif (in_array($this->type, ['fetched', 'local']) && $this->file_path) {
-                    $query->where('file_path', $this->file_path);
-                }
-            })
+            ->when(isset($identity['url']), fn ($query) => $query->where('url', $identity['url']))
+            ->when(isset($identity['file_path']), fn ($query) => $query->where('file_path', $identity['file_path']))
             ->delete();
+    }
+
+    /**
+     * When a source is replaced (new URL, file or type), remove the download
+     * link of the previous media so downloads never serve a stale file.
+     */
+    public function forgetReplacedDownloadSource(): void
+    {
+        if (! $this->wasChanged(['type', 'url', 'file_path', 'metadata', 'sourceable_type', 'sourceable_id'])) {
+            return;
+        }
+
+        $previous = $this->newFromBuilder($this->getRawOriginal());
+        $previousIdentity = $previous->downloadIdentity();
+        if ($previousIdentity === null) {
+            return;
+        }
+
+        $sameLink = $previousIdentity === $this->downloadIdentity()
+            && $previous->type === $this->type
+            && $previous->sourceable_type === $this->sourceable_type
+            && (string) $previous->sourceable_id === (string) $this->sourceable_id;
+        if (! $sameLink) {
+            $previous->deleteDownloadSource();
+        }
+    }
+
+    /** @return array{url?: string, file_path?: string, bunny_stream?: true}|null */
+    private function downloadIdentity(): ?array
+    {
+        if (! $this->isDownloadableSourceType()) {
+            return null;
+        }
+        if ($this->type === 'bunny_stream') {
+            return ['bunny_stream' => true];
+        }
+        if ($this->usesDownloadUrlColumn() && ($url = $this->downloadableUrl())) {
+            return ['url' => $url];
+        }
+        if (in_array($this->type, ['fetched', 'local'], true) && $this->file_path) {
+            return ['file_path' => (string) $this->file_path];
+        }
+
+        return null;
+    }
+
+    /** @param  array<string, string|true>  $identity */
+    private function siblingServesDownloadIdentity(array $identity): bool
+    {
+        return static::query()
+            ->where('sourceable_type', $this->sourceable_type)
+            ->where('sourceable_id', $this->sourceable_id)
+            ->where('type', $this->type)
+            ->where('is_active', true)
+            ->when($this->exists, fn ($query) => $query->whereKeyNot($this->getKey()))
+            ->get()
+            ->contains(fn (VideoSource $sibling): bool => $sibling->downloadIdentity() === $identity);
     }
 
     public function sourceable(): MorphTo
@@ -218,7 +295,7 @@ class VideoSource extends Model
             return $url;
         }
 
-        if (in_array($this->type, ['contabo_object_storage', 'tele_ob'], true)) {
+        if (in_array($this->type, ['contabo_object_storage', 'tele_ob', 'telescope', 'telescope_remote_url'], true)) {
             return $this->downloadableUrl();
         }
 
@@ -244,7 +321,7 @@ class VideoSource extends Model
             return $url;
         }
 
-        if (in_array($this->type, ['contabo_object_storage', 'tele_ob'], true)) {
+        if (in_array($this->type, ['contabo_object_storage', 'tele_ob', 'telescope', 'telescope_remote_url'], true)) {
             $metadata = is_array($this->metadata) ? $this->metadata : [];
 
             foreach ([
@@ -338,6 +415,8 @@ class VideoSource extends Model
             'contabo',
             'contabo_object_storage',
             'tele_ob',
+            'telescope',
+            'telescope_remote_url',
             'bunny_stream',
             'nbx-engine',
         ], true);
@@ -355,6 +434,8 @@ class VideoSource extends Model
             'contabo',
             'contabo_object_storage',
             'tele_ob',
+            'telescope',
+            'telescope_remote_url',
             'bunny_stream',
             'nbx-engine',
         ], true);

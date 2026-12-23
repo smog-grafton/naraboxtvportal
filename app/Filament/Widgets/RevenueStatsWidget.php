@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Filament\Resources\PaymentTransactionResource;
 use App\Services\DashboardMetricsService;
 use Filament\Widgets\StatsOverviewWidget;
@@ -9,6 +10,8 @@ use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class RevenueStatsWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 2;
 
     protected static ?string $pollingInterval = '60s';
@@ -50,9 +53,9 @@ class RevenueStatsWidget extends StatsOverviewWidget
         ];
     }
 
-    private function formatCurrency(float | int | string $amount): string
+    private function formatCurrency(float|int|string $amount): string
     {
-        return 'UGX ' . number_format((float) $amount, 0);
+        return 'UGX '.number_format((float) $amount, 0);
     }
 
     private function formatBreakdown(array $byType): string
@@ -62,7 +65,7 @@ class RevenueStatsWidget extends StatsOverviewWidget
         }
 
         return collect($byType)
-            ->map(fn ($amount, $type): string => $type . ' ' . $this->formatCurrency($amount))
+            ->map(fn ($amount, $type): string => $type.' '.$this->formatCurrency($amount))
             ->implode(' · ');
     }
 }

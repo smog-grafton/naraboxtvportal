@@ -13,6 +13,7 @@ class ListMovies extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
+            \App\Filament\Support\TitleLogoActions::queueBackfillAction('movies'),
             Actions\CreateAction::make(),
         ];
     }

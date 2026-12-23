@@ -2,6 +2,8 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
+use App\Support\AdminPermissionRegistry;
 use Filament\Actions\Action;
 use Filament\Actions\Concerns\InteractsWithActions;
 use Filament\Actions\Contracts\HasActions;
@@ -15,6 +17,7 @@ use Illuminate\Support\Facades\Artisan;
 
 class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
 {
+    use AuthorizesWidgetAccess;
     use InteractsWithActions;
     use InteractsWithForms;
 
@@ -22,7 +25,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
 
     protected static ?int $sort = 2;
 
-    protected int | string | array $columnSpan = 'full';
+    protected int|string|array $columnSpan = 'full';
 
     protected static bool $isLazy = false;
 
@@ -38,6 +41,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function syncCdnReadinessAction(): Action
     {
         return Action::make('syncCdnReadiness')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Sync CDN readiness')
             ->icon('heroicon-o-signal')
             ->color('success')
@@ -62,6 +66,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function syncNbxSourcesAction(): Action
     {
         return Action::make('syncNbxSources')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Sync NBX sources')
             ->icon('heroicon-o-arrow-path-rounded-square')
             ->color('info')
@@ -88,6 +93,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function backfillContaboNbxAction(): Action
     {
         return Action::make('backfillContaboNbx')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Backfill Contabo → NBX')
             ->icon('heroicon-o-cloud-arrow-up')
             ->color('warning')
@@ -121,6 +127,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function diagnoseVideoSourcesAction(): Action
     {
         return Action::make('diagnoseVideoSources')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Diagnose video sources')
             ->icon('heroicon-o-magnifying-glass-circle')
             ->color('gray')
@@ -157,6 +164,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function restoreLegacySourcesAction(): Action
     {
         return Action::make('restoreLegacySources')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Restore legacy sources')
             ->icon('heroicon-o-wrench-screwdriver')
             ->color('warning')
@@ -198,6 +206,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function restoreContaboSourcesAction(): Action
     {
         return Action::make('restoreContaboSources')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Restore Contabo sources')
             ->icon('heroicon-o-cloud')
             ->color('warning')
@@ -235,6 +244,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function repairVideoAvailabilityAction(): Action
     {
         return Action::make('repairVideoAvailability')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Repair video availability')
             ->icon('heroicon-o-lifebuoy')
             ->color('danger')
@@ -274,6 +284,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function syncDownloadsAction(): Action
     {
         return Action::make('syncDownloads')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_CONTENT))
             ->label('Sync video downloads')
             ->icon('heroicon-o-arrow-down-tray')
             ->color('success')
@@ -301,6 +312,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function runQueueAction(): Action
     {
         return Action::make('runQueue')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_SYSTEM))
             ->label('Run queue now')
             ->icon('heroicon-o-play')
             ->color('gray')
@@ -328,6 +340,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function restartQueuesAction(): Action
     {
         return Action::make('restartQueues')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_SYSTEM))
             ->label('Restart queues')
             ->icon('heroicon-o-power')
             ->color('danger')
@@ -342,6 +355,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function reconcilePaymentsAction(): Action
     {
         return Action::make('reconcilePayments')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_FINANCE))
             ->label('Reconcile payments')
             ->icon('heroicon-o-banknotes')
             ->color('success')
@@ -350,7 +364,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
                 $outputs = [];
                 foreach (['iotec:reconcile-pending', 'pawapay:reconcile-pending'] as $command) {
                     Artisan::call($command);
-                    $outputs[] = $command . ': ' . trim(Artisan::output());
+                    $outputs[] = $command.': '.trim(Artisan::output());
                 }
 
                 $this->notifyCommandResult('Payment reconciliation finished', implode("\n\n", $outputs));
@@ -360,6 +374,7 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
     public function expireSubscriptionsAction(): Action
     {
         return Action::make('expireSubscriptions')
+            ->visible(fn (): bool => $this->canRun(AdminPermissionRegistry::OPERATE_FINANCE))
             ->label('Expire subscriptions')
             ->icon('heroicon-o-clock')
             ->color('gray')
@@ -369,5 +384,10 @@ class OpsCommandCenterWidget extends Widget implements HasActions, HasForms
 
                 $this->notifyCommandResult('Subscription expiry command finished', trim(Artisan::output()));
             });
+    }
+
+    private function canRun(string $permission): bool
+    {
+        return auth()->user()?->hasPermission($permission) ?? false;
     }
 }

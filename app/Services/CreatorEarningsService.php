@@ -18,7 +18,8 @@ class CreatorEarningsService
 {
     public function __construct(
         private readonly CreatorWalletService $wallets,
-        private readonly UserNotificationService $notifications
+        private readonly UserNotificationService $notifications,
+        private readonly CreatorAuditService $audit
     )
     {
     }
@@ -108,6 +109,60 @@ class CreatorEarningsService
         }
 
         return $count;
+    }
+
+    /**
+     * Release eligible pending earnings for one creator immediately. This is
+     * the per-creator admin override for the normal hold-period command.
+     *
+     * @return array{count:int, amount_minor:int}
+     */
+    public function releasePendingForUser(User $user, User $admin): array
+    {
+        if (! $admin->isAdmin()) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'earnings' => ['Only an administrator can release pending creator earnings.'],
+            ]);
+        }
+
+        $count = 0;
+        $amountMinor = 0;
+        CreatorEarning::query()
+            ->where('user_id', $user->id)
+            ->where('status', 'pending')
+            ->where('eligibility_status', 'creator_eligible')
+            ->orderBy('id')
+            ->get()
+            ->each(function (CreatorEarning $earning) use ($user, $admin, &$count, &$amountMinor): void {
+                DB::transaction(function () use ($earning, $user, $admin, &$count, &$amountMinor): void {
+                    $locked = CreatorEarning::query()->lockForUpdate()->find($earning->id);
+                    if (! $locked || $locked->status !== 'pending' || $locked->eligibility_status !== 'creator_eligible') {
+                        return;
+                    }
+
+                    $amount = max(0, (int) ($locked->creator_amount_minor ?? MoneyService::toMinor((string) $locked->creator_amount)));
+                    $locked->update([
+                        'status' => 'available',
+                        'available_at' => now(),
+                        'notes' => trim(($locked->notes ? $locked->notes.' ' : '').'Released immediately by admin.'),
+                    ]);
+                    if ($amount > 0) {
+                        $this->wallets->makeAvailable($locked->user, $amount, (string) $locked->id, 'creator_earning');
+                    }
+                    $this->audit->record(
+                        'creator.pending_earnings_released',
+                        $admin,
+                        $user,
+                        $locked,
+                        ['status' => 'pending'],
+                        ['status' => 'available', 'amount_minor' => $amount, 'manual_release' => true]
+                    );
+                    $count++;
+                    $amountMinor += $amount;
+                });
+            });
+
+        return ['count' => $count, 'amount_minor' => $amountMinor];
     }
 
     public function reverseForTransaction(

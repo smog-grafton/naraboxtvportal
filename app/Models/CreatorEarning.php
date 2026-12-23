@@ -2,11 +2,11 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
-use Illuminate\Database\Eloquent\Builder;
 
 class CreatorEarning extends Model
 {
@@ -31,6 +31,11 @@ class CreatorEarning extends Model
         'eligibility_status',
         'calculation_snapshot',
         'idempotency_key',
+        'earning_type',
+        'commissionable_amount_minor',
+        'title_snapshot',
+        'qualified_watch_seconds',
+        'metadata',
     ];
 
     protected function casts(): array
@@ -42,6 +47,7 @@ class CreatorEarning extends Model
             'creator_amount' => 'decimal:2',
             'available_at' => 'datetime',
             'calculation_snapshot' => 'array',
+            'metadata' => 'array',
         ];
     }
 

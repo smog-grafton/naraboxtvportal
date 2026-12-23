@@ -5,12 +5,17 @@ namespace App\Filament\Resources;
 use App\Filament\Resources\UserResource\Pages;
 use App\Filament\Resources\UserResource\RelationManagers\IpActivitiesRelationManager;
 use App\Models\ProtectedPayer;
+use App\Models\Movie;
 use App\Models\SubscriptionPlan;
+use App\Models\UserSubscription;
+use App\Models\TVShow;
 use App\Models\User;
 use App\Services\AccountSecurityService;
 use App\Services\IdentityNormalizer;
 use App\Services\SecurityEventService;
 use App\Services\SecurityRuleService;
+use App\Services\SubscriptionEntitlementService;
+use App\Support\AdminPermissionRegistry;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Notifications\Notification;
@@ -18,6 +23,7 @@ use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Database\Eloquent\Builder;
 
 class UserResource extends Resource
 {
@@ -30,6 +36,40 @@ class UserResource extends Resource
     protected static ?string $modelLabel = 'User';
 
     protected static ?string $pluralModelLabel = 'Users';
+
+    /**
+     * Project the direct modern ledger in SQL for the list. This avoids one
+     * resolver query per row on large customer tables; shared/legacy cases are
+     * still available in the per-user inspector.
+     */
+    public static function getEloquentQuery(): Builder
+    {
+        $now = now();
+        $base = UserSubscription::query()
+            ->whereColumn('user_subscriptions.user_id', 'users.id')
+            ->whereIn('user_subscriptions.status', ['ACTIVE', 'SCHEDULED'])
+            ->where('user_subscriptions.expires_at', '>', $now)
+            ->orderByRaw('user_subscriptions.started_at <= ? desc', [$now])
+            ->orderBy('user_subscriptions.started_at')
+            ->orderBy('user_subscriptions.id');
+
+        $plan = (clone $base)
+            ->join('subscription_plans', 'subscription_plans.id', '=', 'user_subscriptions.subscription_plan_id')
+            ->select('subscription_plans.name')
+            ->limit(1);
+        $status = (clone $base)
+            ->selectRaw("CASE WHEN user_subscriptions.started_at <= ? THEN 'ACTIVE' ELSE 'SCHEDULED' END", [$now])
+            ->limit(1);
+        $expires = (clone $base)->select('user_subscriptions.expires_at')->limit(1);
+        $source = (clone $base)->select('user_subscriptions.entitlement_source')->limit(1);
+
+        return parent::getEloquentQuery()
+            ->select('users.*')
+            ->selectSub($plan, 'effective_plan_name')
+            ->selectSub($status, 'effective_subscription_status')
+            ->selectSub($expires, 'effective_subscription_expires_at')
+            ->selectSub($source, 'effective_entitlement_source');
+    }
 
     public static function form(Form $form): Form
     {
@@ -53,7 +93,8 @@ class UserResource extends Resource
                             ->relationship('role', 'display_name')
                             ->required()
                             ->disabled(fn (?User $record) => $record?->isAdmin() && User::whereHas('role', fn ($q) => $q->where('name', 'admin'))->where('account_status', 'ACTIVE')->count() <= 1)
-                            ->dehydrated()
+                            ->visible(fn (): bool => static::canManageRoles())
+                            ->dehydrated(fn (): bool => static::canManageRoles())
                             ->preload(),
                         Forms\Components\DateTimePicker::make('email_verified_at')
                             ->label('Email Verified At'),
@@ -61,6 +102,7 @@ class UserResource extends Resource
                     ->columns(2),
 
                 Forms\Components\Section::make('Account Security')
+                    ->visible(fn (): bool => static::canManageUserSecurity())
                     ->schema([
                         Forms\Components\TextInput::make('account_status')->disabled()->dehydrated(false),
                         Forms\Components\TextInput::make('risk_level')->disabled()->dehydrated(false),
@@ -83,6 +125,7 @@ class UserResource extends Resource
                     ])->columns(3)->collapsed(),
 
                 Forms\Components\Section::make('Password')
+                    ->visible(fn (): bool => static::canManageUserSecurity())
                     ->schema([
                         Forms\Components\TextInput::make('password')
                             ->password()
@@ -94,23 +137,20 @@ class UserResource extends Resource
                     ]),
 
                 Forms\Components\Section::make('Subscription')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
                     ->schema([
-                        Forms\Components\Select::make('plan')
-                            ->options(fn () => ['FREE' => 'FREE'] + SubscriptionPlan::where('is_active', true)->pluck('name', 'name')->toArray())
-                            ->searchable()
-                            ->required()
-                            ->default('FREE')
-                            ->helperText('Use plans from subscription_plans table (Daily Access, Weekly Access, etc.)'),
-                        Forms\Components\Select::make('plan_status')
-                            ->options([
-                                'ACTIVE' => 'ACTIVE',
-                                'EXPIRED' => 'EXPIRED',
-                                'NONE' => 'NONE',
-                            ])
-                            ->required()
-                            ->default('NONE'),
-                        Forms\Components\DatePicker::make('renewal_date')
-                            ->label('Renewal Date'),
+                        Forms\Components\Placeholder::make('effective_plan')
+                            ->content(fn (?User $record) => $record ? app(SubscriptionEntitlementService::class)->resolve($record)['plan_name'] : 'Created after save'),
+                        Forms\Components\Placeholder::make('effective_subscription_status')
+                            ->label('Effective status')
+                            ->content(fn (?User $record) => $record ? app(SubscriptionEntitlementService::class)->resolve($record)['effective_status'] : '—'),
+                        Forms\Components\Placeholder::make('effective_expiration')
+                            ->label('Exact expiration')
+                            ->content(fn (?User $record) => $record ? (app(SubscriptionEntitlementService::class)->resolve($record)['expires_at'] ?? '—') : '—'),
+                        Forms\Components\Placeholder::make('subscription_management_help')
+                            ->label('Authoritative management')
+                            ->content('Use “Grant subscription” from the record actions. Legacy plan fields are controlled projections and cannot be edited here.')
+                            ->columnSpanFull(),
                     ])
                     ->columns(3),
 
@@ -157,7 +197,10 @@ class UserResource extends Resource
                     ->label('Verified')
                     ->boolean()
                     ->sortable(),
-                Tables\Columns\TextColumn::make('plan')
+                Tables\Columns\TextColumn::make('effective_plan_name')
+                    ->label('Effective plan')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
+                    ->state(fn (User $record) => $record->effective_plan_name ?: ($record->plan ?? 'FREE'))
                     ->badge()
                     ->color(fn (string $state): string => match ($state) {
                         'FREE' => 'gray',
@@ -165,7 +208,10 @@ class UserResource extends Resource
                         'ELITE' => 'success',
                         default => 'gray',
                     }),
-                Tables\Columns\TextColumn::make('plan_status')
+                Tables\Columns\TextColumn::make('effective_subscription_status')
+                    ->label('Effective status')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
+                    ->state(fn (User $record) => $record->effective_subscription_status ?: ($record->plan_status ?? 'NONE'))
                     ->badge()
                     ->color(fn (string $state): string => match ($state) {
                         'ACTIVE' => 'success',
@@ -176,9 +222,16 @@ class UserResource extends Resource
                 Tables\Columns\TextColumn::make('phone')
                     ->searchable()
                     ->toggleable(isToggledHiddenByDefault: true),
-                Tables\Columns\TextColumn::make('renewal_date')
-                    ->date()
+                Tables\Columns\TextColumn::make('effective_subscription_expires_at')
+                    ->label('Exact expiration')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
+                    ->dateTime()
                     ->sortable()
+                    ->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('effective_entitlement_source')
+                    ->label('Entitlement origin')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
+                    ->placeholder('LEGACY / FREE')
                     ->toggleable(isToggledHiddenByDefault: true),
                 Tables\Columns\TextColumn::make('created_at')
                     ->dateTime()
@@ -186,6 +239,19 @@ class UserResource extends Resource
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
+                Tables\Filters\Filter::make('active_subscribers')
+                    ->label('Active subscribers')
+                    ->query(fn (Builder $query) => $query->whereExists(UserSubscription::query()
+                        ->selectRaw('1')->whereColumn('user_subscriptions.user_id', 'users.id')
+                        ->whereIn('status', ['ACTIVE', 'SCHEDULED'])->where('started_at', '<=', now())->where('expires_at', '>', now()))),
+                Tables\Filters\Filter::make('scheduled_subscribers')
+                    ->label('Scheduled subscribers')
+                    ->query(fn (Builder $query) => $query->whereExists(UserSubscription::query()
+                        ->selectRaw('1')->whereColumn('user_subscriptions.user_id', 'users.id')
+                        ->where('status', 'SCHEDULED')->where('started_at', '>', now())->where('expires_at', '>', now()))),
+                Tables\Filters\Filter::make('payment_restricted')
+                    ->label('Payment-restricted accounts')
+                    ->query(fn (Builder $query) => $query->where('account_status', 'PAYMENT_RESTRICTED')),
                 Tables\Filters\SelectFilter::make('account_status')->options(array_combine(
                     ['ACTIVE', 'PAYMENT_RESTRICTED', 'SUSPENDED', 'BANNED'],
                     ['Active', 'Payment restricted', 'Suspended', 'Banned']
@@ -197,9 +263,45 @@ class UserResource extends Resource
             ])
             ->actions([
                 Tables\Actions\EditAction::make(),
+                Tables\Actions\Action::make('grant_subscription')
+                    ->label('Grant subscription')
+                    ->icon('heroicon-o-gift')
+                    ->color('success')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
+                    ->form(static::subscriptionGrantForm())
+                    ->action(function (User $record, array $data): void {
+                        $plan = SubscriptionPlan::query()->findOrFail($data['subscription_plan_id']);
+                        $grant = app(SubscriptionEntitlementService::class)->grant($record, $plan, $data, auth()->user());
+                        Notification::make()->title('Subscription grant recorded')
+                            ->body('Effective through '.$grant->expires_at?->toIso8601String())
+                            ->success()->send();
+                    }),
+                Tables\Actions\Action::make('inspect_playback_access')
+                    ->label('Inspect access')
+                    ->icon('heroicon-o-magnifying-glass')
+                    ->visible(fn (): bool => static::canManageSubscriptions())
+                    ->form([
+                        Forms\Components\Select::make('content_type')->options(['MOVIE' => 'Movie', 'TV_SHOW' => 'TV show'])->required(),
+                        Forms\Components\TextInput::make('content_id')->numeric()->required(),
+                        Forms\Components\TextInput::make('device_id')->label('Linked device (optional)')
+                            ->helperText('Used only as support context; this inspector does not create a playback lease.'),
+                    ])
+                    ->action(function (User $record, array $data): void {
+                        $content = $data['content_type'] === 'TV_SHOW'
+                            ? TVShow::query()->find($data['content_id'])
+                            : Movie::query()->find($data['content_id']);
+                        if (! $content) {
+                            Notification::make()->title('Content not found')->danger()->send();
+                            return;
+                        }
+                        $decision = app(\App\Services\MediaAccessService::class)->evaluate($content, $record);
+                        Notification::make()->title($decision['has_access'] ? 'Playback allowed' : 'Playback denied')
+                            ->body(($decision['code'] ?? 'UNKNOWN').' · '.($decision['reason'] ?? 'No reason provided'))
+                            ->persistent()->send();
+                    }),
                 Tables\Actions\Action::make('restrict_payments')
                     ->label('Restrict Payments')->icon('heroicon-o-no-symbol')->color('warning')->requiresConfirmation()
-                    ->visible(fn (User $record) => $record->account_status === 'ACTIVE' && ! $record->isAdmin())
+                    ->visible(fn (User $record) => static::canManageUserSecurity() && $record->account_status === 'ACTIVE' && ! $record->isAdmin())
                     ->form([
                         Forms\Components\Textarea::make('reason')->required(),
                         Forms\Components\Textarea::make('notes'),
@@ -231,7 +333,7 @@ class UserResource extends Resource
                     }),
                 Tables\Actions\Action::make('restore_user')
                     ->label('Restore Active')->icon('heroicon-o-check-circle')->color('success')->requiresConfirmation()
-                    ->visible(fn (User $record) => $record->account_status !== 'ACTIVE')
+                    ->visible(fn (User $record) => static::canManageUserSecurity() && $record->account_status !== 'ACTIVE')
                     ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                     ->action(function (User $record, array $data): void {
                         app(AccountSecurityService::class)->activate($record, $data['reason'], $data['notes'] ?? null, auth()->user());
@@ -239,6 +341,7 @@ class UserResource extends Resource
                     }),
                 Tables\Actions\Action::make('force_logout')
                     ->label('Force Logout')->icon('heroicon-o-arrow-right-start-on-rectangle')->requiresConfirmation()
+                    ->visible(fn (): bool => static::canManageUserSecurity())
                     ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                     ->action(function (User $record, array $data): void {
                         app(AccountSecurityService::class)->revokeSessions($record);
@@ -247,6 +350,7 @@ class UserResource extends Resource
                     }),
                 Tables\Actions\Action::make('block_email')
                     ->label('Block Exact Email')->icon('heroicon-o-envelope')->requiresConfirmation()
+                    ->visible(fn (): bool => static::canManageUserSecurity())
                     ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                     ->action(function (User $record, array $data): void {
                         app(SecurityRuleService::class)->storeIdentity('EMAIL', $record->email, 'BLOCK_LOGIN', $data['reason'], ['notes' => $data['notes'] ?? null, 'created_by' => auth()->id(), 'risk_level' => 'CRITICAL']);
@@ -254,7 +358,7 @@ class UserResource extends Resource
                     }),
                 Tables\Actions\Action::make('block_google')
                     ->label('Block Google Identity')->icon('heroicon-o-identification')->requiresConfirmation()
-                    ->visible(fn (User $record) => $record->socialAccounts()->where('provider', 'google')->exists())
+                    ->visible(fn (User $record) => static::canManageUserSecurity() && $record->socialAccounts()->where('provider', 'google')->exists())
                     ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes')])
                     ->action(function (User $record, array $data): void {
                         $sub = $record->socialAccounts()->where('provider', 'google')->value('provider_user_id');
@@ -264,7 +368,7 @@ class UserResource extends Resource
                     }),
                 Tables\Actions\Action::make('block_ip')
                     ->label('Block Recent IP')->icon('heroicon-o-globe-alt')->color('warning')->requiresConfirmation()
-                    ->visible(fn (User $record) => filled($record->last_payment_ip ?: $record->last_login_ip ?: $record->registration_ip))
+                    ->visible(fn (User $record) => static::canManageUserSecurity() && filled($record->last_payment_ip ?: $record->last_login_ip ?: $record->registration_ip))
                     ->form([Forms\Components\Textarea::make('reason')->required(), Forms\Components\Textarea::make('notes'), Forms\Components\DateTimePicker::make('expires_at')->required()->default(now()->addHour())])
                     ->action(function (User $record, array $data): void {
                         $ip = $record->last_payment_ip ?: $record->last_login_ip ?: $record->registration_ip;
@@ -273,7 +377,7 @@ class UserResource extends Resource
                     }),
                 Tables\Actions\Action::make('protect_payer')
                     ->label('Protect Recent Payer')->icon('heroicon-o-phone-x-mark')->color('warning')->requiresConfirmation()
-                    ->visible(fn (User $record) => $record->paymentTransactions()->whereNotNull('payer_phone')->exists())
+                    ->visible(fn (User $record) => static::canManageUserSecurity() && $record->paymentTransactions()->whereNotNull('payer_phone')->exists())
                     ->form([
                         Forms\Components\Select::make('reason')->options(['OWNER_REPORTED_UNAUTHORIZED' => 'Owner reported unauthorized', 'SUSPECTED_ABUSE_TARGET' => 'Suspected abuse target', 'CONFIRMED_ABUSE_TARGET' => 'Confirmed abuse target', 'FRAUD_INVESTIGATION' => 'Fraud investigation', 'ADMIN_BLOCK' => 'Admin block'])->required(),
                         Forms\Components\Textarea::make('notes'),
@@ -305,6 +409,10 @@ class UserResource extends Resource
 
     public static function canSuspendOrBan(User $record): bool
     {
+        if (! static::canManageUserSecurity()) {
+            return false;
+        }
+
         if ($record->getKey() === auth()->id()) {
             return false;
         }
@@ -313,5 +421,61 @@ class UserResource extends Resource
             || User::whereHas('role', fn ($query) => $query->where('name', 'admin'))
                 ->where('account_status', 'ACTIVE')
                 ->count() > 1;
+    }
+
+    public static function canEdit(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        return parent::canEdit($record)
+            && (! $record instanceof User || ! $record->isAdmin() || auth()->user()?->isAdmin());
+    }
+
+    public static function canManageRoles(): bool
+    {
+        return auth()->user()?->hasPermission(AdminPermissionRegistry::MANAGE_USER_ROLES) ?? false;
+    }
+
+    public static function canManageSubscriptions(): bool
+    {
+        return auth()->user()?->hasPermission(AdminPermissionRegistry::MANAGE_USER_SUBSCRIPTIONS) ?? false;
+    }
+
+    /** @return array<int, \Filament\Forms\Components\Component> */
+    public static function subscriptionGrantForm(): array
+    {
+        return [
+            Forms\Components\Select::make('subscription_plan_id')
+                ->label('Subscription plan')
+                ->options(fn () => SubscriptionPlan::query()->where('is_active', true)->orderBy('sort_order')->pluck('name', 'id')->all())
+                ->searchable()->required(),
+            Forms\Components\Select::make('grant_type')->required()->default('COMPENSATION')->options([
+                'VERIFIED_MANUAL_PAYMENT' => 'Verified manual payment',
+                'COMPENSATION' => 'Customer compensation',
+                'COMPLIMENTARY' => 'Complimentary subscription',
+                'PROMOTIONAL' => 'Promotional subscription',
+                'FREE_TRIAL' => 'Free trial',
+                'ADMINISTRATIVE_ADJUSTMENT' => 'Administrative adjustment',
+            ]),
+            Forms\Components\DateTimePicker::make('starts_at')->label('Start at')->default(now())->required(),
+            Forms\Components\TextInput::make('periods')->integer()->minValue(1)->default(1)
+                ->helperText('Uses the plan’s configured duration.'),
+            Forms\Components\TextInput::make('duration_days')->integer()->minValue(1)
+                ->helperText('Optional authorised custom duration; overrides plan periods.'),
+            Forms\Components\Toggle::make('extend_existing')->default(true)
+                ->helperText('Same-plan access extends; a different plan is safely scheduled after current access.'),
+            Forms\Components\Toggle::make('replace_existing')->default(false)
+                ->helperText('Only non-financial grants can be replaced. Paid time is always protected and must be scheduled after.'),
+            Forms\Components\Toggle::make('confirm_replace')->default(false)
+                ->helperText('Required only when replacing a prior non-financial grant.'),
+            Forms\Components\TextInput::make('external_reference')->maxLength(255)
+                ->helperText('Only for independently verified payment evidence.'),
+            Forms\Components\Textarea::make('reason')->required()->maxLength(4000),
+            Forms\Components\Textarea::make('notes')->label('Administrative notes')->maxLength(8000),
+            Forms\Components\Hidden::make('idempotency_key')->default(fn () => 'admin-grant:'.auth()->id().':'.(string) \Illuminate\Support\Str::uuid()),
+        ];
+    }
+
+    public static function canManageUserSecurity(): bool
+    {
+        return auth()->user()?->hasPermission(AdminPermissionRegistry::MANAGE_USER_SECURITY) ?? false;
     }
 }

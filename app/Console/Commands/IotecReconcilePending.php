@@ -2,66 +2,48 @@
 
 namespace App\Console\Commands;
 
+use App\Jobs\ReconcilePaymentTransaction;
 use App\Models\PaymentGateway;
 use App\Models\PaymentTransaction;
-use App\Services\IoTeCService;
-use App\Services\PaymentApprovalService;
 use Illuminate\Console\Command;
 
 class IotecReconcilePending extends Command
 {
-    protected $signature = 'iotec:reconcile-pending {--minutes=10}';
+    protected $signature = 'iotec:reconcile-pending {--minutes=10} {--limit=250}';
 
     protected $description = 'Reconcile pending ioTec Pay transactions (check status and finalize)';
 
     public function handle(): int
     {
-        $minutes = (int) $this->option('minutes');
         $gateway = PaymentGateway::where('slug', 'iotec')->first();
         if (! $gateway) {
             $this->warn('ioTec gateway not found.');
+
             return self::SUCCESS;
         }
 
-        $cutoff = now()->subMinutes($minutes);
+        $cutoff = now();
         $transactions = PaymentTransaction::where('payment_gateway_id', $gateway->id)
             ->where('status', 'PENDING')
-            ->where('created_at', '<', $cutoff)
-            ->get();
+            ->where(function ($query) use ($cutoff): void {
+                $query->whereNull('next_reconciliation_at')
+                    ->orWhere('next_reconciliation_at', '<=', $cutoff);
+            })
+            ->orderBy('id')
+            ->limit(max(1, (int) $this->option('limit')))
+            ->pluck('id');
 
         if ($transactions->isEmpty()) {
             return self::SUCCESS;
         }
 
-        $service = new IoTeCService($gateway);
-        $updated = 0;
-
-        foreach ($transactions as $transaction) {
-            if (! $transaction->gateway_transaction_id) {
-                continue;
-            }
-            $result = $service->getStatus($transaction->gateway_transaction_id);
-            $normalized = $result['normalized'] ?? 'pending';
-
-            if ($normalized === 'success') {
-                $transaction->update([
-                    'status' => 'SUCCESS',
-                    'gateway_response' => array_merge($transaction->gateway_response ?? [], ['reconcile' => $result]),
-                ]);
-                PaymentApprovalService::grantAccess($transaction);
-                $updated++;
-            } elseif ($normalized === 'failed') {
-                $transaction->update([
-                    'status' => 'FAILED',
-                    'gateway_response' => array_merge($transaction->gateway_response ?? [], ['reconcile' => $result]),
-                ]);
-                $updated++;
-            }
+        foreach ($transactions as $transactionId) {
+            // The job owns its priority connection and queue. Do not send
+            // payment recovery work to the legacy default backlog.
+            ReconcilePaymentTransaction::dispatch((int) $transactionId);
         }
 
-        if ($updated > 0) {
-            $this->info("Reconciled {$updated} ioTec transaction(s).");
-        }
+        $this->info("Queued {$transactions->count()} ioTec transaction(s) for reconciliation.");
 
         return self::SUCCESS;
     }

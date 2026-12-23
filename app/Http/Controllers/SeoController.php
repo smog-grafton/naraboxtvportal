@@ -2,21 +2,24 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Article;
 use App\Models\Movie;
 use App\Models\TVShow;
 use App\Models\VJ;
-use App\Models\Article;
-use Illuminate\Http\Request;
+use App\Services\FrontendUrlService;
+use App\Services\Storage\LaravelAssetUrlResolver;
 use Illuminate\Support\Str;
 
 class SeoController extends Controller
 {
+    public function __construct(private readonly FrontendUrlService $frontendUrls) {}
+
     /**
      * Get base URL for images and canonical URLs
      */
     private function getBaseUrl(): string
     {
-        return rtrim((string) config('app.frontend_url', 'https://naraboxtv.com'), '/');
+        return $this->frontendUrls->baseUrl();
     }
 
     /**
@@ -25,26 +28,16 @@ class SeoController extends Controller
     private function getImageUrl(?string $path, string $fallback = '/assets/images/backdrop/backdrop.jpg'): string
     {
         if (empty($path)) {
-            return $this->getBaseUrl() . $fallback;
+            return $this->getBaseUrl().$fallback;
         }
 
-        // If it's already a full URL, return as is
-        if (filter_var($path, FILTER_VALIDATE_URL)) {
-            return $path;
-        }
-
-        // If it starts with /storage, it's a storage file
-        if (str_starts_with($path, '/storage/')) {
-            return rtrim((string) config('app.url'), '/') . $path;
-        }
-
-        // If it starts with /, it's a public asset
-        if (str_starts_with($path, '/')) {
-            return $this->getBaseUrl() . $path;
-        }
-
-        // Otherwise, assume it's a storage file
-        return rtrim((string) config('app.url'), '/') . '/storage/' . ltrim($path, '/');
+        // SEO must use the exact same migration-aware source as the API.
+        // The old implementation always made a /storage URL for a raw key,
+        // which produces a 404 after that key has moved to object storage.
+        // Full URLs remain unchanged and legacy local media remains a safe
+        // fallback inside LaravelAssetUrlResolver.
+        return app(LaravelAssetUrlResolver::class)->publicUrl($path)
+            ?? $this->getBaseUrl().$fallback;
     }
 
     /**
@@ -58,7 +51,7 @@ class SeoController extends Controller
 
         // Strip HTML tags
         $cleaned = strip_tags($description);
-        
+
         // Remove extra whitespace
         $cleaned = preg_replace('/\s+/', ' ', $cleaned);
         $cleaned = trim($cleaned);
@@ -104,7 +97,7 @@ class SeoController extends Controller
             ->with('vj')
             ->first();
 
-        if (!$movie) {
+        if (! $movie) {
             abort(404);
         }
 
@@ -122,7 +115,7 @@ class SeoController extends Controller
         $ogImage = $this->getImageUrl($movie->backdrop ?: $movie->thumbnail);
 
         // Canonical URL - use /movies/ to match Next.js route structure
-        $canonical = $this->getBaseUrl() . "/movies/{$slug}";
+        $canonical = $this->getBaseUrl()."/movies/{$slug}";
 
         return view('seo.page', [
             'title' => $title,
@@ -145,7 +138,7 @@ class SeoController extends Controller
             ->with('vj')
             ->first();
 
-        if (!$tvShow) {
+        if (! $tvShow) {
             abort(404);
         }
 
@@ -163,7 +156,7 @@ class SeoController extends Controller
         $ogImage = $this->getImageUrl($tvShow->backdrop ?: $tvShow->thumbnail);
 
         // Canonical URL
-        $canonical = $this->getBaseUrl() . "/tv-shows/{$slug}";
+        $canonical = $this->getBaseUrl()."/tv-shows/{$slug}";
 
         return view('seo.page', [
             'title' => $title,
@@ -185,11 +178,11 @@ class SeoController extends Controller
         $vj = VJ::where('is_active', true)
             ->where(function ($query) use ($slug) {
                 $query->where('slug', $slug)
-                      ->orWhere('id', $slug);
+                    ->orWhere('id', $slug);
             })
             ->first();
 
-        if (!$vj) {
+        if (! $vj) {
             abort(404);
         }
 
@@ -206,7 +199,7 @@ class SeoController extends Controller
         $ogImage = $this->getImageUrl($vj->banner ?: $vj->image);
 
         // Canonical URL - always use slug
-        $canonical = $this->getBaseUrl() . "/vjs/{$vjSlug}";
+        $canonical = $this->getBaseUrl()."/vjs/{$vjSlug}";
 
         return view('seo.page', [
             'title' => $title,
@@ -226,10 +219,10 @@ class SeoController extends Controller
     {
         $names = VJ::where('is_active', true)->orderByDesc('is_featured')->limit(4)->pluck('name')->implode(', ');
         $archiveNames = $names !== '' ? $names : 'Ugandan VJs';
-        $title = "Ugandan VJs & Translated Movie Archives | NaraBox TV";
+        $title = 'Ugandan VJs & Translated Movie Archives | NaraBox TV';
         $description = $this->cleanDescription("Browse VJ-translated movie and TV-show archives from {$archiveNames} on NaraBox TV, with latest, trending, and top-rated titles.");
-        $canonical = $this->getBaseUrl() . "/vjs";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $canonical = $this->getBaseUrl().'/vjs';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -251,11 +244,11 @@ class SeoController extends Controller
         $article = Article::where('is_published', true)
             ->where(function ($query) use ($slug) {
                 $query->where('slug', $slug)
-                      ->orWhere('id', $slug);
+                    ->orWhere('id', $slug);
             })
             ->first();
 
-        if (!$article) {
+        if (! $article) {
             abort(404);
         }
 
@@ -263,7 +256,7 @@ class SeoController extends Controller
         $title = $this->articleTitle($article);
         $description = $this->articleDescription($article);
         $ogImage = $this->getImageUrl($article->og_image ?: $article->image);
-        $canonical = $this->getBaseUrl() . "/news/{$articleSlug}";
+        $canonical = $this->getBaseUrl()."/news/{$articleSlug}";
 
         return view('seo.page', [
             'title' => $title,
@@ -282,10 +275,10 @@ class SeoController extends Controller
     public function newsListing()
     {
         $articleCount = Article::where('is_published', true)->count();
-        $title = "Movie News, Reviews & Editorial Features | NaraBox TV";
+        $title = 'Movie News, Reviews & Editorial Features | NaraBox TV';
         $description = "Explore {$articleCount}+ NaraBox editorial stories covering movie news, factual reviews, VJ profiles, promotional spotlights, and entertainment features.";
-        $canonical = $this->getBaseUrl() . "/news";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $canonical = $this->getBaseUrl().'/news';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -303,10 +296,10 @@ class SeoController extends Controller
      */
     public function contact()
     {
-        $title = "Contact Us – NaraBox TV Support & Inquiries";
-        $description = "Get in touch with NaraBox TV. Contact us for technical support, billing inquiries, VJ cooperation, or general questions. Email: info@naraboxtv.com, Phone: +256 702 093354";
-        $canonical = $this->getBaseUrl() . "/contact";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'Contact Us – NaraBox TV Support & Inquiries';
+        $description = 'Get in touch with NaraBox TV. Contact us for technical support, billing inquiries, VJ cooperation, or general questions. Email: info@naraboxtv.com, Phone: +256 702 093354';
+        $canonical = $this->getBaseUrl().'/contact';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -324,10 +317,10 @@ class SeoController extends Controller
      */
     public function about()
     {
-        $title = "About NaraBox TV – SMOG CODERS | Mulinda Akiibu";
-        $description = "NaraBox TV is owned by SMOG CODERS, developed and designed by software engineer Mulinda Akiibu. Part of Nara Group of Companies, operating since 2021-08-16.";
-        $canonical = $this->getBaseUrl() . "/about";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'About NaraBox TV – SMOG CODERS | Mulinda Akiibu';
+        $description = 'NaraBox TV is owned by SMOG CODERS, developed and designed by software engineer Mulinda Akiibu. Part of Nara Group of Companies, operating since 2021-08-16.';
+        $canonical = $this->getBaseUrl().'/about';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -345,10 +338,10 @@ class SeoController extends Controller
      */
     public function helpCenter()
     {
-        $title = "Help Center – NaraBox TV Technical Support";
-        $description = "Get help with NaraBox TV. Find answers to frequently asked questions about billing, streaming, account management, and technical support.";
-        $canonical = $this->getBaseUrl() . "/help-center";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'Help Center – NaraBox TV Technical Support';
+        $description = 'Get help with NaraBox TV. Find answers to frequently asked questions about billing, streaming, account management, and technical support.';
+        $canonical = $this->getBaseUrl().'/help-center';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -366,10 +359,10 @@ class SeoController extends Controller
      */
     public function deviceSupport()
     {
-        $title = "Device Support – All Devices Supported | NaraBox TV";
-        $description = "NaraBox TV supports all devices: iOS, Android, Smart TVs, PC, Gaming Consoles, Tablets, and streaming devices. Check compatibility and firmware requirements.";
-        $canonical = $this->getBaseUrl() . "/device-support";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'Device Support – All Devices Supported | NaraBox TV';
+        $description = 'NaraBox TV supports all devices: iOS, Android, Smart TVs, PC, Gaming Consoles, Tablets, and streaming devices. Check compatibility and firmware requirements.';
+        $canonical = $this->getBaseUrl().'/device-support';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -387,10 +380,10 @@ class SeoController extends Controller
      */
     public function privacyPolicy()
     {
-        $title = "Privacy Policy – NaraBox TV Data Protection";
-        $description = "NaraBox TV privacy protocol. Learn how we collect, store, and protect your data. Identity encryption rules and operator telemetry policies.";
-        $canonical = $this->getBaseUrl() . "/privacy-policy";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'Privacy Policy – NaraBox TV Data Protection';
+        $description = 'NaraBox TV privacy protocol. Learn how we collect, store, and protect your data. Identity encryption rules and operator telemetry policies.';
+        $canonical = $this->getBaseUrl().'/privacy-policy';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -408,10 +401,10 @@ class SeoController extends Controller
      */
     public function terms()
     {
-        $title = "Terms of Service – NaraBox TV Mission Terms";
-        $description = "NaraBox TV terms of mission. Service authorization, identity integrity, and mission duration policies. Review conduct and compliance rules.";
-        $canonical = $this->getBaseUrl() . "/terms";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'Terms of Service – NaraBox TV Mission Terms';
+        $description = 'NaraBox TV terms of mission. Service authorization, identity integrity, and mission duration policies. Review conduct and compliance rules.';
+        $canonical = $this->getBaseUrl().'/terms';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -429,10 +422,10 @@ class SeoController extends Controller
      */
     public function live()
     {
-        $title = "Live Streams – Watch Live & Archived Streams | NaraBox TV";
-        $description = "Watch live streams and archived broadcasts on NaraBox TV. Enjoy VJ-translated live content, exclusive shows, and real-time commentary.";
-        $canonical = $this->getBaseUrl() . "/live";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'Live Streams – Watch Live & Archived Streams | NaraBox TV';
+        $description = 'Watch live streams and archived broadcasts on NaraBox TV. Enjoy VJ-translated live content, exclusive shows, and real-time commentary.';
+        $canonical = $this->getBaseUrl().'/live';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -450,10 +443,10 @@ class SeoController extends Controller
      */
     public function movies()
     {
-        $title = "VJ Translated Movies & Luganda Films | NaraBox TV";
-        $description = "Watch and download VJ-translated movies on NaraBox TV. Browse Luganda translated movies, latest releases, trending titles, and archives by Ugandan VJs.";
-        $canonical = $this->getBaseUrl() . "/movies";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'VJ Translated Movies & Luganda Films | NaraBox TV';
+        $description = 'Watch and download VJ-translated movies on NaraBox TV. Browse Luganda translated movies, latest releases, trending titles, and archives by Ugandan VJs.';
+        $canonical = $this->getBaseUrl().'/movies';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,
@@ -471,10 +464,10 @@ class SeoController extends Controller
      */
     public function tvShows()
     {
-        $title = "VJ Translated TV Shows & Series | NaraBox TV";
-        $description = "Watch and download VJ-translated TV shows and series on NaraBox TV. Explore Luganda translated series, trending shows, seasons, and VJ archives.";
-        $canonical = $this->getBaseUrl() . "/tv-shows";
-        $ogImage = $this->getBaseUrl() . "/assets/images/meta/metaog.jpeg";
+        $title = 'VJ Translated TV Shows & Series | NaraBox TV';
+        $description = 'Watch and download VJ-translated TV shows and series on NaraBox TV. Explore Luganda translated series, trending shows, seasons, and VJ archives.';
+        $canonical = $this->getBaseUrl().'/tv-shows';
+        $ogImage = $this->getBaseUrl().'/assets/images/meta/metaog.jpeg';
 
         return view('seo.page', [
             'title' => $title,

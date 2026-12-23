@@ -18,7 +18,8 @@ class CreatorContentSubmission extends Model
         'video_source_id', 'processing_job_id', 'progress_percent',
         'processing_stage', 'status_message', 'failure_reason',
         'processing_profile', 'result_metadata', 'retry_count',
-        'last_retried_at', 'completed_at',
+        'last_retried_at', 'completed_at', 'creator_processing_profile_id',
+        'creator_processing_addon_id',
     ];
 
     protected function casts(): array
@@ -49,5 +50,15 @@ class CreatorContentSubmission extends Model
     public function uploadSessions(): HasMany
     {
         return $this->hasMany(CreatorUploadSession::class, 'submission_id');
+    }
+
+    public function creatorProcessingProfile(): BelongsTo
+    {
+        return $this->belongsTo(CreatorProcessingProfile::class);
+    }
+
+    public function creatorProcessingAddon(): BelongsTo
+    {
+        return $this->belongsTo(CreatorProcessingAddon::class);
     }
 }

@@ -8,13 +8,19 @@ use App\Models\CreatorWithdrawalRequest;
 use App\Models\Partner;
 use App\Services\PartnerWithdrawalService;
 use App\Services\IoTeCService;
+use App\Services\PartnerWalletService;
+use App\Services\WithdrawalPolicyService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 
 class PartnerPayoutController extends Controller
 {
-    public function __construct(private readonly PartnerWithdrawalService $withdrawals)
+    public function __construct(
+        private readonly PartnerWithdrawalService $withdrawals,
+        private readonly WithdrawalPolicyService $policy,
+        private readonly PartnerWalletService $wallets
+    )
     {
     }
 
@@ -25,6 +31,8 @@ class PartnerPayoutController extends Controller
 
         return response()->json(['success' => true, 'data' => [
             'payout_methods' => CreatorPayoutMethod::forUser($partner->user_id)->get()->map(fn (CreatorPayoutMethod $method) => $this->formatMethod($method)),
+            'wallet' => $this->wallets->balances($partner->user),
+            'withdrawal_policy' => $this->policy->publicPolicy('partner'),
         ]]);
     }
 
@@ -53,6 +61,7 @@ class PartnerPayoutController extends Controller
                 ]);
             }
             $validated['phone_number'] = IoTeCService::normalizePhone($phone);
+            $validated['provider'] = $this->normalizeProvider($validated['provider'] ?? null);
         }
         if ($validated['is_default']) {
             CreatorPayoutMethod::forUser($partner->user_id)->update(['is_default' => false]);
@@ -72,6 +81,55 @@ class PartnerPayoutController extends Controller
         ]));
 
         return response()->json(['success' => true, 'data' => ['payout_method' => $this->formatMethod($method)]], 201);
+    }
+
+    public function updateMethod(Request $request, int $id): JsonResponse
+    {
+        $partner = $this->partner($request);
+        if (! $partner) return $this->denied();
+
+        $method = CreatorPayoutMethod::forUser($partner->user_id)->findOrFail($id);
+        $validated = $request->validate([
+            'provider' => ['nullable', 'string', 'max:50'],
+            'phone_number' => ['required_if:method_type,mobile_money', 'nullable', 'string', 'max:20'],
+            'account_name' => ['nullable', 'string', 'max:255'],
+            'is_default' => ['sometimes', 'boolean'],
+        ]);
+        $protected = $method->protected_details ?? [];
+        if (array_key_exists('phone_number', $validated)) {
+            if (! IoTeCService::validatePhone((string) $validated['phone_number'])) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['phone_number' => ['Enter a valid Uganda mobile money number.']]);
+            }
+            $protected['phone_number'] = IoTeCService::normalizePhone((string) $validated['phone_number']);
+            unset($validated['phone_number']);
+        }
+        if (array_key_exists('account_name', $validated)) {
+            $protected['account_name'] = $validated['account_name'];
+            unset($validated['account_name']);
+        }
+        if (! empty($validated['is_default'])) {
+            CreatorPayoutMethod::forUser($partner->user_id)->where('id', '!=', $id)->update(['is_default' => false]);
+        }
+        $method->update(array_merge($validated, [
+            'protected_details' => $protected,
+            'details_fingerprint' => hash_hmac('sha256', json_encode($protected), (string) config('app.key')),
+            'is_verified' => false,
+            'verification_status' => 'pending',
+            'changed_at' => now(),
+            'withdrawal_hold_until' => now()->addHours((int) config('creator.payout_change_hold_hours', 48)),
+        ]));
+
+        return response()->json(['success' => true, 'data' => ['payout_method' => $this->formatMethod($method->fresh())]]);
+    }
+
+    public function deleteMethod(Request $request, int $id): JsonResponse
+    {
+        $partner = $this->partner($request);
+        if (! $partner) return $this->denied();
+        $method = CreatorPayoutMethod::forUser($partner->user_id)->findOrFail($id);
+        $method->delete();
+
+        return response()->json(['success' => true]);
     }
 
     public function withdrawals(Request $request): JsonResponse
@@ -171,11 +229,18 @@ class PartnerPayoutController extends Controller
         return [
             'id' => $withdrawal->id,
             'amount_minor' => (int) ($withdrawal->amount_minor ?? 0),
+            'requested_amount_minor' => $withdrawal->grossAmountMinor(),
+            'fee_rate_bps' => (int) ($withdrawal->fee_rate_bps ?? 0),
+            'fee_rate_percent' => ((int) ($withdrawal->fee_rate_bps ?? 0)) / 100,
+            'fee_amount_minor' => $withdrawal->feeAmountMinor(),
+            'net_amount_minor' => $withdrawal->netAmountMinor(),
             'currency' => $withdrawal->currency ?? 'UGX',
             'status' => $withdrawal->status,
             'reference' => $withdrawal->reference,
-            'method_display' => $withdrawal->payoutMethod?->method_type === 'mobile_money'
-                ? ($withdrawal->payoutMethod?->masked_phone ?? 'Mobile Money')
+            'method_display' => ($withdrawal->payout_snapshot['method_type'] ?? $withdrawal->payoutMethod?->method_type) === 'mobile_money'
+                ? ($withdrawal->payout_snapshot['phone_number'] ?? null
+                    ? IoTeCService::maskPhone((string) $withdrawal->payout_snapshot['phone_number'])
+                    : ($withdrawal->payoutMethod?->masked_phone ?? 'Mobile Money'))
                 : ($withdrawal->payoutMethod?->masked_account ?? 'Bank'),
             'requested_at' => $withdrawal->requested_at?->toIso8601String(),
             'processed_at' => $withdrawal->processed_at?->toIso8601String(),
@@ -185,5 +250,12 @@ class PartnerPayoutController extends Controller
             'provider_status' => $withdrawal->provider_status,
             'last_reconciled_at' => $withdrawal->last_reconciled_at?->toIso8601String(),
         ];
+    }
+
+    private function normalizeProvider(?string $provider): ?string
+    {
+        $value = strtoupper(trim((string) $provider));
+
+        return in_array($value, ['MTN', 'AIRTEL'], true) ? $value : ($value !== '' ? $value : null);
     }
 }

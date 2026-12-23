@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Filament\Resources\PaymentTransactionResource;
 use App\Models\PaymentTransaction;
 use Filament\Tables;
@@ -10,6 +11,8 @@ use Filament\Widgets\TableWidget;
 
 class LatestTransactionsWidget extends TableWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 5;
 
     protected static bool $isLazy = false;

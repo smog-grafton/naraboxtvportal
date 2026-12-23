@@ -50,7 +50,7 @@ class PaymentGatewayResource extends Resource
                         Forms\Components\TextInput::make('display_name')
                             ->required()
                             ->maxLength(255),
-                        Forms\Components\FileUpload::make('logo_path')
+                        \App\Filament\Forms\PublicMediaUpload::make('logo_path')
                             ->label('Logo')
                             ->disk('public')
                             ->directory('payment-gateways')
@@ -235,7 +235,7 @@ class PaymentGatewayResource extends Resource
                 Tables\Columns\TextColumn::make('name')
                     ->searchable()
                     ->sortable(),
-                Tables\Columns\ImageColumn::make('logo_path')
+                \App\Filament\Forms\PublicMediaColumn::make('logo_path')
                     ->label('Logo')
                     ->disk('public')
                     ->size(40),

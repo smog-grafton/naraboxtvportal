@@ -27,6 +27,10 @@ class AdminPanelProvider extends PanelProvider
             ->id('admin')
             ->path('admin')
             ->login()
+            ->renderHook(\Filament\View\PanelsRenderHook::PAGE_END,
+                fn () => view('filament.focus-relations'),
+                scopes: [\App\Filament\Resources\MovieResource\Pages\EditMovie::class,
+                    \App\Filament\Resources\TVShowResource\Pages\EditTVShow::class])
             ->colors([
                 'primary' => Color::Amber,
             ])
@@ -41,6 +45,7 @@ class AdminPanelProvider extends PanelProvider
                 \App\Filament\Widgets\PlatformOverviewWidget::class,
                 \App\Filament\Widgets\QuickAccessWidget::class,
                 \App\Filament\Widgets\OpsCommandCenterWidget::class,
+                \App\Filament\Widgets\QueueRuntimeWidget::class,
                 \App\Filament\Widgets\RevenueStatsWidget::class,
                 \App\Filament\Widgets\CustomerCommerceWidget::class,
                 \App\Filament\Widgets\SubscriptionPlansWidget::class,

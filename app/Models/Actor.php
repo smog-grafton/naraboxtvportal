@@ -5,7 +5,6 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class Actor extends Model
@@ -18,12 +17,13 @@ class Actor extends Model
         'image',
         'role',
         'bio',
+        'tmdb_person_id',
     ];
 
     protected static function boot()
     {
         parent::boot();
-        
+
         static::creating(function ($actor) {
             if (empty($actor->slug)) {
                 $actor->slug = static::makeUniqueSlug((string) $actor->name);
@@ -42,7 +42,7 @@ class Actor extends Model
         $base = Str::slug($name);
 
         if ($base === '') {
-            $base = 'actor-' . substr(md5($name), 0, 12);
+            $base = 'actor-'.substr(md5($name), 0, 12);
         }
 
         $slug = $base;
@@ -53,7 +53,7 @@ class Actor extends Model
             ->when($ignoreId, fn ($query) => $query->whereKeyNot($ignoreId))
             ->exists()
         ) {
-            $slug = $base . '-' . $suffix++;
+            $slug = $base.'-'.$suffix++;
         }
 
         return $slug;
@@ -68,18 +68,7 @@ class Actor extends Model
             return null;
         }
 
-        // If it's already a full URL, return it
-        if (str_starts_with($this->image, 'http://') || str_starts_with($this->image, 'https://')) {
-            return $this->image;
-        }
-
-        // If it's a storage path, return the full URL
-        if (Storage::disk('public')->exists($this->image)) {
-            return Storage::disk('public')->url($this->image);
-        }
-
-        // Fallback to the stored value
-        return $this->image;
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($this->image);
     }
 
     public function movies(): BelongsToMany

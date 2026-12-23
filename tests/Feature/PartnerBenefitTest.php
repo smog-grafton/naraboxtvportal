@@ -6,7 +6,6 @@ use App\Models\Movie;
 use App\Models\Partner;
 use App\Models\PartnerAttribution;
 use App\Models\PartnerBenefit;
-use App\Models\PartnerBenefitClaim;
 use App\Models\PartnerBenefitType;
 use App\Models\PaymentGateway;
 use App\Models\PaymentTransaction;
@@ -14,6 +13,7 @@ use App\Models\TVShow;
 use App\Models\User;
 use App\Services\MediaAccessService;
 use App\Services\PartnerBenefitService;
+use Database\Seeders\PartnerBenefitSeeder;
 use Database\Seeders\PartnerBenefitTypeSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
@@ -25,7 +25,9 @@ class PartnerBenefitTest extends TestCase
     use RefreshDatabase;
 
     private User $viewer;
+
     private Partner $partner;
+
     private User $partnerOwner;
 
     protected function setUp(): void
@@ -195,6 +197,18 @@ class PartnerBenefitTest extends TestCase
         $this->seed(PartnerBenefitTypeSeeder::class);
         $this->assertSame(2, PartnerBenefitType::query()->count());
         $this->assertSame(0, PartnerBenefitType::query()->where('globally_enabled', true)->count());
+    }
+
+    public function test_partner_benefit_seeder_creates_safe_disabled_rows_without_resetting_existing_choices(): void
+    {
+        $this->seed(PartnerBenefitSeeder::class);
+        $this->assertSame(2, PartnerBenefit::query()->where('partner_id', $this->partner->id)->count());
+        $this->assertSame(0, PartnerBenefit::query()->where('partner_id', $this->partner->id)->where('enabled', true)->count());
+
+        $benefit = PartnerBenefit::query()->where('partner_id', $this->partner->id)->firstOrFail();
+        $benefit->update(['enabled' => true]);
+        $this->seed(PartnerBenefitSeeder::class);
+        $this->assertTrue($benefit->fresh()->enabled);
     }
 
     public function test_partner_can_configure_an_administrator_enabled_offer(): void

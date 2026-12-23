@@ -13,6 +13,7 @@ use App\Models\UserIpActivity;
 use App\Models\UserPurchase;
 use App\Models\UserRental;
 use App\Models\UserSubscription;
+use App\Support\PaymentRequestFingerprint;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -92,12 +93,6 @@ class PaymentSecurityService
             return ['response' => $this->rejectWithMessage($request, $context, 'PAYMENT_SECURITY_BLOCK', 'Payment initiation is temporarily unavailable for this account.', 403, 'CRITICAL'), 'lock' => null];
         }
 
-        if ($this->alreadyEntitled($request, $user)) {
-            $this->events->record('ACTIVE_ENTITLEMENT_BLOCK', ['user_id' => $user->id, 'risk_level' => 'NORMAL'], $request);
-
-            return ['response' => $this->rejectWithMessage($request, $context, 'ACTIVE_ENTITLEMENT', $request->input('type') === 'SUBSCRIPTION' ? 'You already have an active subscription.' : 'You already have access to this title.', 422, 'NORMAL'), 'lock' => null];
-        }
-
         if ($context['payer_phone']) {
             $protected = ProtectedPayer::effective()->where('normalized_phone', $context['payer_phone'])->first();
             if ($protected) {
@@ -117,14 +112,25 @@ class PaymentSecurityService
             return ['response' => $this->rejectWithMessage($request, $context, 'PAYMENT_IN_PROGRESS', 'A payment request is already being processed. Please wait.', 429, 'WATCH', 5), 'lock' => null];
         }
 
-        if ($this->newAccountLimitReached($user)) {
-            $this->accounts->restrictPayments($user, 'New account exceeded the safe payment-attempt threshold.', null, 'AUTOMATIC', null, $context);
-
-            return ['response' => $this->rejectWithMessage($request, $context, 'NEW_ACCOUNT_PAYMENT_LIMIT', 'Payment initiation is temporarily unavailable for this account.', 403, 'HIGH'), 'lock' => $lock];
+        // Idempotency must be considered before entitlement, cooldown and rate
+        // limits: a reconnecting client must receive its original intent, not a
+        // fresh provider debit or a misleading active-entitlement rejection.
+        if ($existing = $this->existingIdempotentTransaction($request, $user, $context)) {
+            return ['response' => $this->existingIntentResponse($existing), 'lock' => $lock];
         }
 
-        if ($existing = $this->existingIdempotentTransaction($request, $user)) {
-            return ['response' => $this->rejectWithMessage($request, $context, 'DUPLICATE_PAYMENT_REQUEST', 'A matching payment request is already being processed.', 429, 'WATCH', 10, ['transaction_ref' => $existing->transaction_ref]), 'lock' => $lock];
+        if ($this->alreadyEntitled($request, $user)) {
+            $this->events->record('ACTIVE_ENTITLEMENT_BLOCK', ['user_id' => $user->id, 'risk_level' => 'NORMAL'], $request);
+
+            return ['response' => $this->rejectWithMessage($request, $context, 'ACTIVE_ENTITLEMENT', $request->input('type') === 'SUBSCRIPTION' ? 'You already have an active subscription.' : 'You already have access to this title.', 422, 'NORMAL'), 'lock' => $lock];
+        }
+
+        if ($this->newAccountLimitReached($user)) {
+            if ($this->settings->get('automatic_payment_restriction_enabled')) {
+                $this->accounts->restrictPayments($user, 'New account exceeded the safe payment-attempt threshold.', null, 'AUTOMATIC', null, $context);
+            }
+
+            return ['response' => $this->rejectWithMessage($request, $context, 'NEW_ACCOUNT_PAYMENT_LIMIT', 'Please wait before starting another payment.', 429, 'WATCH', (int) config('payment-security.new_account.cooldown_seconds', 300)), 'lock' => $lock];
         }
 
         if ($this->pendingLimitReached($request, $user)) {
@@ -252,16 +258,11 @@ class PaymentSecurityService
     {
         $type = strtoupper((string) $request->input('type'));
         if ($type === 'SUBSCRIPTION') {
-            if (UserSubscription::where('user_id', $user->id)->where('status', 'ACTIVE')->where('expires_at', '>', now())->exists()) {
-                return true;
+            // An explicit extension is a product-supported prepayment action.
+            if ($request->boolean('extend_existing')) {
+                return false;
             }
-            if ($user->plan_status === 'ACTIVE' && strtoupper((string) $user->plan) !== 'FREE'
-                && (! $user->renewal_date || $user->renewal_date->isFuture())) {
-                return true;
-            }
-
-            return $user->subscriptions()->where('status', 'ACTIVE')
-                ->where(fn ($q) => $q->whereNull('end_date')->orWhere('end_date', '>=', today()))->exists();
+            return app(SubscriptionEntitlementService::class)->resolve($user)['has_active_subscription'];
         }
 
         $model = strtoupper((string) $request->input('media_type')) === 'TV_SHOW' ? TVShow::class : Movie::class;
@@ -292,14 +293,25 @@ class PaymentSecurityService
             ->count() >= $max;
     }
 
-    private function existingIdempotentTransaction(Request $request, User $user): ?PaymentTransaction
+    private function existingIdempotentTransaction(Request $request, User $user, array $context): ?PaymentTransaction
     {
         $key = trim((string) $request->header('Idempotency-Key'));
         if ($key === '') {
             return null;
         }
 
-        return PaymentTransaction::where('user_id', $user->id)->where('idempotency_key', mb_substr($key, 0, 128))->first();
+        $transaction = PaymentTransaction::query()
+            ->with('paymentGateway')
+            ->where('user_id', $user->id)
+            ->where('idempotency_key', mb_substr($key, 0, 128))
+            ->first();
+        if (! $transaction) {
+            return null;
+        }
+        if (! hash_equals(PaymentRequestFingerprint::fromTransaction($transaction), PaymentRequestFingerprint::fromRequest($request, $context['gateway']))) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException('An idempotency key cannot be reused with different payment parameters.');
+        }
+        return $transaction;
     }
 
     private function newAccountLimitReached(User $user): bool
@@ -310,6 +322,7 @@ class PaymentSecurityService
 
         return PaymentAttempt::where('user_id', $user->id)
             ->where('occurred_at', '>=', now()->subMinutes((int) config('payment-security.new_account.window_minutes', 30)))
+            ->where('allowed', true)
             ->count() >= (int) config('payment-security.new_account.max_attempts', 3);
     }
 
@@ -448,9 +461,25 @@ class PaymentSecurityService
 
     private function lockKey(Request $request, array $context): string
     {
+        $idempotency = trim((string) $request->header('Idempotency-Key'));
         return 'payment:lock:'.hash('sha256', implode('|', [
-            (string) $context['user_id'], (string) $context['payment_type'], (string) $request->input('media_type'),
+            (string) $context['user_id'], $idempotency !== '' ? 'idempotency:'.$idempotency : (string) $context['payment_type'], (string) $request->input('media_type'),
             (string) $request->input('media_id'), (string) $request->input('subscription_plan_id'),
         ]));
+    }
+
+    private function existingIntentResponse(PaymentTransaction $transaction): JsonResponse
+    {
+        $state = app(PaymentLifecycleService::class)->clientStatus($transaction);
+        return response()->json([
+            'idempotent_replay' => true,
+            'message' => 'Existing payment request returned; no additional debit was initiated.',
+            'transaction_ref' => $transaction->transaction_ref,
+            'payment_id' => $transaction->id,
+            'status' => $state['status'],
+            'state' => $state['state'],
+            'can_retry' => $state['can_retry'],
+            'next_poll_seconds' => $state['next_poll_seconds'] ?? null,
+        ]);
     }
 }

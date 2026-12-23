@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Concerns\AuthorizesPageAccess;
 use App\Services\RuntimeSecuritySettings;
 use App\Services\SecurityEventService;
 use Filament\Notifications\Notification;
@@ -9,18 +10,19 @@ use Filament\Pages\Page;
 
 class EmergencySecurityControls extends Page
 {
+    use AuthorizesPageAccess;
+
     protected static ?string $navigationIcon = 'heroicon-o-exclamation-triangle';
+
     protected static ?string $navigationGroup = 'Security';
+
     protected static ?string $navigationLabel = 'Emergency Controls';
+
     protected static ?int $navigationSort = 1;
+
     protected static string $view = 'filament.pages.emergency-security-controls';
 
     public array $controls = [];
-
-    public static function canAccess(): bool
-    {
-        return (bool) auth()->user()?->isAdmin();
-    }
 
     public function mount(RuntimeSecuritySettings $settings): void
     {

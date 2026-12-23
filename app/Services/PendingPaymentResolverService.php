@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Events\PaymentFailed;
 use App\Models\PaymentGateway;
 use App\Models\PaymentTransaction;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 
 class PendingPaymentResolverService
@@ -14,8 +15,8 @@ class PendingPaymentResolverService
     public function __construct(
         private readonly PawaPayService $pawaPayService,
         private readonly FlutterwaveService $flutterwaveService,
-    ) {
-    }
+        private readonly PaymentLifecycleService $lifecycle,
+    ) {}
 
     public function resolvePendingContentTransaction(
         int $userId,
@@ -55,7 +56,7 @@ class PendingPaymentResolverService
         string $transactionableType,
         int $transactionableId,
     ): ?PaymentTransaction {
-        return PaymentTransaction::query()
+        $transaction = PaymentTransaction::query()
             ->with('paymentGateway')
             ->where('user_id', $userId)
             ->where('transactionable_type', $transactionableType)
@@ -63,17 +64,42 @@ class PendingPaymentResolverService
             ->where('status', 'PENDING')
             ->latest('id')
             ->first();
+
+        return $transaction && $this->blocksNewAttempt($transaction) ? $transaction : null;
     }
 
     public function getPendingSubscriptionTransaction(int $userId): ?PaymentTransaction
     {
-        return PaymentTransaction::query()
+        $transaction = PaymentTransaction::query()
             ->with('paymentGateway')
             ->where('user_id', $userId)
             ->where('type', 'SUBSCRIPTION')
             ->where('status', 'PENDING')
             ->latest('id')
             ->first();
+
+        return $transaction && $this->blocksNewAttempt($transaction) ? $transaction : null;
+    }
+
+    /**
+     * Return only pending transactions that should suppress another checkout.
+     * This is intentionally the same rule used by the single-title access
+     * evaluator, but performs one bounded account query for entitlement
+     * snapshots instead of one query per poster.
+     *
+     * @return Collection<int, PaymentTransaction>
+     */
+    public function blockingTransactionsForUser(int $userId): Collection
+    {
+        return PaymentTransaction::query()
+            ->with('paymentGateway')
+            ->where('user_id', $userId)
+            ->where('status', 'PENDING')
+            ->whereIn('type', ['SUBSCRIPTION', 'RENT', 'BUY'])
+            ->latest('id')
+            ->get()
+            ->filter(fn (PaymentTransaction $transaction) => $this->blocksNewAttempt($transaction))
+            ->values();
     }
 
     public function resolve(PaymentTransaction $transaction): PaymentTransaction
@@ -114,37 +140,16 @@ class PendingPaymentResolverService
 
     private function resolveIotec(PaymentTransaction $transaction, PaymentGateway $gateway): PaymentTransaction
     {
-        if (! $transaction->gateway_transaction_id) {
-            return $this->expireTimedOutPending(
-                $transaction,
-                'Payment request never reached ioTec. Please try again.'
-            );
-        }
-
         $service = new IoTeCService($gateway);
-        $statusResult = $service->getStatus($transaction->gateway_transaction_id);
-        $normalized = strtolower((string) ($statusResult['normalized'] ?? 'pending'));
-        $message = $statusResult['error'] ?? ($statusResult['raw']['statusMessage'] ?? null);
+        $statusResult = $transaction->gateway_transaction_id
+            ? $service->getStatus($transaction->gateway_transaction_id)
+            : ($transaction->external_reference
+                ? $service->getStatusByExternalId($transaction->external_reference)
+                : ['normalized' => 'unknown', 'error' => 'No provider reference is available']);
 
-        if ($normalized === 'success') {
-            return $this->markSuccess($transaction, [
-                'status_check' => $statusResult,
-            ], $statusResult['raw'] ?? $statusResult);
-        }
-
-        if ($normalized === 'failed') {
-            return $this->markFailed(
-                $transaction,
-                $message ?? 'Payment failed',
-                ['status_check' => $statusResult],
-                $statusResult['raw'] ?? $statusResult
-            );
-        }
-
-        return $this->expireTimedOutPending(
-            $transaction,
-            $message ?? 'Payment confirmation timed out. Please try again.'
-        );
+        // Unknown and stale are intentionally still PENDING in the legacy column. This
+        // path may be called by a status refresh, so it never turns a timeout into failure.
+        return $this->lifecycle->recordProviderResponse($transaction, $statusResult);
     }
 
     private function resolvePawaPay(PaymentTransaction $transaction): PaymentTransaction
@@ -301,5 +306,14 @@ class PendingPaymentResolverService
     private function isTimedOut(PaymentTransaction $transaction): bool
     {
         return (bool) $transaction->created_at?->lte(now()->subMinutes(self::PENDING_TIMEOUT_MINUTES));
+    }
+
+    private function blocksNewAttempt(PaymentTransaction $transaction): bool
+    {
+        if ($transaction->paymentGateway?->type === 'MANUAL') {
+            return true;
+        }
+
+        return $this->lifecycle->effectiveLocalStatus($transaction) !== 'stale';
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Concerns\AuthorizesPageAccess;
 use App\Services\NbxCatalogRecoveryService;
 use App\Services\ResyncRunTracker;
 use Filament\Notifications\Notification;
@@ -10,6 +11,8 @@ use Illuminate\Support\Facades\Artisan;
 
 class NbxCatalogRecoveryPage extends Page
 {
+    use AuthorizesPageAccess;
+
     protected static ?string $navigationIcon = 'heroicon-o-arrow-path';
 
     protected static ?string $navigationLabel = 'NBX Catalog Recovery';

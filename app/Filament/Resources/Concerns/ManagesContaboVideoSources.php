@@ -26,12 +26,19 @@ trait ManagesContaboVideoSources
         $publicUrl = '';
         $objectKey = null;
         $fileSize = isset($data['file_size']) ? (int) $data['file_size'] : null;
+        $inspection = [];
         $sourceMode = 'update_only';
 
         if ($remoteUrl !== '') {
             if ($service->isContaboPublicUrl($remoteUrl)) {
-                $publicUrl = $remoteUrl;
-                $objectKey = $service->objectKeyFromPublicUrl($remoteUrl);
+                $result = $service->validateExistingObject($remoteUrl);
+                if (! ($result['ok'] ?? false)) {
+                    throw new \RuntimeException((string) ($result['error'] ?? 'Existing object validation failed.'));
+                }
+                $publicUrl = (string) $result['public_url'];
+                $objectKey = isset($result['key']) ? (string) $result['key'] : null;
+                $fileSize = isset($result['file_size']) ? (int) $result['file_size'] : $fileSize;
+                $inspection = is_array($result['inspection'] ?? null) ? $result['inspection'] : [];
                 $sourceMode = 'direct_url';
             } else {
                 return $this->queueContaboRemoteFetch($record, $remoteUrl, $data, $assetType, $service);
@@ -39,8 +46,14 @@ trait ManagesContaboVideoSources
         } elseif ($uploadPath !== '') {
             if ($this->isRemoteVideoPath($uploadPath)) {
                 if ($service->isContaboPublicUrl($uploadPath)) {
-                    $publicUrl = $uploadPath;
-                    $objectKey = $service->objectKeyFromPublicUrl($uploadPath);
+                    $result = $service->validateExistingObject($uploadPath);
+                    if (! ($result['ok'] ?? false)) {
+                        throw new \RuntimeException((string) ($result['error'] ?? 'Existing object validation failed.'));
+                    }
+                    $publicUrl = (string) $result['public_url'];
+                    $objectKey = isset($result['key']) ? (string) $result['key'] : null;
+                    $fileSize = isset($result['file_size']) ? (int) $result['file_size'] : $fileSize;
+                    $inspection = is_array($result['inspection'] ?? null) ? $result['inspection'] : [];
                     $sourceMode = 'direct_url';
                 } else {
                     return $this->queueContaboRemoteFetch($record, $uploadPath, $data, $assetType, $service);
@@ -48,21 +61,16 @@ trait ManagesContaboVideoSources
             } elseif ($this->contaboObjectExists($uploadPath, $service)) {
                 $objectKey = $service->normalizeKey($uploadPath);
                 $publicUrl = $service->publicUrl($objectKey);
-                $fileSize = $this->contaboObjectSize($objectKey, $service) ?: $fileSize;
+                $result = $service->validateExistingObject($publicUrl);
+                if (! ($result['ok'] ?? false)) {
+                    throw new \RuntimeException((string) ($result['error'] ?? 'Existing object validation failed.'));
+                }
+                $fileSize = isset($result['file_size']) ? (int) $result['file_size'] : $fileSize;
+                $inspection = is_array($result['inspection'] ?? null) ? $result['inspection'] : [];
                 $sourceMode = 'upload';
             } elseif (Storage::disk('public')->exists($uploadPath)) {
                 $sourceMode = 'upload';
-                $result = $service->uploadLocalFile(
-                    Storage::disk('public')->path($uploadPath),
-                    basename($uploadPath),
-                    [
-                        'asset_type' => $assetType,
-                        'sourceable_type' => $owner::class,
-                        'sourceable_id' => (int) $owner->id,
-                        'quality' => (string) ($data['quality'] ?? 'auto'),
-                        'format' => (string) ($data['format'] ?? 'auto'),
-                    ]
-                );
+                $result = $this->copyPublicUploadToObjectStorage($uploadPath, $service, $owner, $assetType, $data);
 
                 if (! ($result['ok'] ?? false)) {
                     throw new \RuntimeException((string) ($result['error'] ?? 'Object-storage upload failed.'));
@@ -73,6 +81,7 @@ trait ManagesContaboVideoSources
                 $publicUrl = (string) ($result['public_url'] ?? '');
                 $objectKey = isset($result['key']) ? (string) $result['key'] : null;
                 $fileSize = isset($result['file_size']) ? (int) $result['file_size'] : $fileSize;
+                $inspection = is_array($result['inspection'] ?? null) ? $result['inspection'] : [];
             } else {
                 throw new \RuntimeException('The uploaded file could not be found on the selected object storage target or public disk.');
             }
@@ -103,12 +112,20 @@ trait ManagesContaboVideoSources
             'object_key' => $objectKey,
             'bucket' => $service->bucket(),
             'endpoint' => $service->endpoint(),
+            'requested_active' => (bool) ($data['is_active'] ?? true),
             'public_url' => $publicUrl,
             'download_url' => $publicUrl,
             'mp4_url' => $publicUrl,
             'playback_type' => strtolower($resolvedFormat) === 'm3u8' ? 'hls' : 'mp4',
             'last_synced_at' => now()->toDateTimeString(),
         ]);
+        if ($inspection !== []) {
+            $metadata['media_validation'] = $inspection;
+            $metadata['media_validation_status'] = 'passed';
+        } elseif ($sourceMode !== 'update_only') {
+            $metadata['media_validation'] = null;
+            $metadata['media_validation_status'] = 'skipped';
+        }
 
         $payload = [
             'type' => 'contabo_object_storage',
@@ -121,7 +138,9 @@ trait ManagesContaboVideoSources
             'source_group' => 'contabo:'.$owner::class.':'.$owner->id,
             'quality_label' => strtolower($resolvedFormat) === 'm3u8' ? 'auto' : (string) ($data['quality'] ?? $record?->quality ?? 'auto'),
             'file_size' => $fileSize ?: $record?->file_size,
-            'duration_seconds' => $data['duration_seconds'] ?? $record?->duration_seconds,
+            'duration_seconds' => isset($inspection['duration_seconds'])
+                ? (int) round((float) $inspection['duration_seconds'])
+                : ($data['duration_seconds'] ?? $record?->duration_seconds),
             'is_primary' => (bool) ($data['is_primary'] ?? $record?->is_primary ?? false),
             'is_active' => (bool) ($data['is_active'] ?? true),
             'storage_disk' => $service->diskName(),
@@ -130,6 +149,23 @@ trait ManagesContaboVideoSources
             'storage_target_key' => $service->targetKey(),
             'metadata' => $metadata,
         ];
+        if ($inspection !== []) {
+            $payload = array_merge($payload, [
+                'health_status' => 'healthy',
+                'last_health_check_at' => now(),
+                'last_health_error' => null,
+                'consecutive_failures' => 0,
+                'verified_at' => now(),
+            ]);
+        } elseif ($sourceMode !== 'update_only') {
+            $payload = array_merge($payload, [
+                'health_status' => 'unknown',
+                'last_health_check_at' => null,
+                'last_health_error' => null,
+                'consecutive_failures' => 0,
+                'verified_at' => null,
+            ]);
+        }
 
         if ($record) {
             $record->update($payload);
@@ -229,13 +265,48 @@ trait ManagesContaboVideoSources
         }
     }
 
-    private function contaboObjectSize(string $key, ContaboObjectStorageService $service): ?int
+    /**
+     * The generic public alias now points to object storage. When an admin
+     * selects a different per-source target, stream object-to-object instead
+     * of attempting Storage::path() or staging a large video locally.
+     *
+     * @return array{ok: bool, key?: string, public_url?: string, file_size?: int|null, inspection?: array<string, mixed>, error?: string|null}
+     */
+    private function copyPublicUploadToObjectStorage(string $uploadPath, ContaboObjectStorageService $service, object $owner, string $assetType, array $data): array
     {
-        try {
-            return Storage::disk($service->diskName())->size($key);
-        } catch (\Throwable) {
-            return null;
+        $source = Storage::disk('public');
+        $destination = Storage::disk($service->diskName());
+        $objectKey = $service->buildObjectKey(
+            basename($uploadPath),
+            $assetType,
+            $owner::class,
+            (int) $owner->id,
+            (string) ($data['quality'] ?? 'auto'),
+            (string) ($data['format'] ?? 'auto'),
+        );
+        $stream = $source->readStream($uploadPath);
+        if (! is_resource($stream)) {
+            return ['ok' => false, 'error' => 'The uploaded object could not be opened for transfer.'];
         }
+
+        try {
+            $written = $destination->writeStream($objectKey, $stream, ['visibility' => 'public']);
+        } finally {
+            fclose($stream);
+        }
+        if ($written !== true) {
+            return ['ok' => false, 'error' => 'The selected object-storage target did not confirm the upload.'];
+        }
+
+        $publicUrl = $service->publicUrl($objectKey);
+        $validation = $service->validateExistingObject($publicUrl);
+        if (! ($validation['ok'] ?? false)) {
+            return ['ok' => false, 'error' => (string) ($validation['error'] ?? 'The copied object failed validation.')];
+        }
+
+        $source->delete($uploadPath);
+
+        return $validation;
     }
 
     private function registerContaboSourceWithNbx(VideoSource $source): void
@@ -293,12 +364,18 @@ trait ManagesContaboVideoSources
     {
         $service = $this->objectStorageServiceForSource($record);
         $url = $this->objectStorageUrlForSource($record);
+        $validation = $service->validateExistingObject($url);
+        if (! ($validation['ok'] ?? false)) {
+            throw new \RuntimeException(
+                (string) ($validation['error'] ?? 'The object-storage source failed media validation and cannot be backfilled.')
+            );
+        }
 
         return [
-            'key' => $service->objectKeyFromPublicUrl($url),
+            'key' => $validation['key'] ?? $service->objectKeyFromPublicUrl($url),
             'url' => $url,
             'disk' => $service->diskName(),
-            'size' => $record->file_size,
+            'size' => $validation['file_size'] ?? $record->file_size,
         ];
     }
 }

@@ -7,7 +7,6 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
-use Illuminate\Support\Facades\Storage;
 
 class Partner extends Model
 {
@@ -26,6 +25,11 @@ class Partner extends Model
         'payout_hold_days',
         'minimum_payout_minor',
         'rate_overrides',
+        'commission_scope',
+        'earnings_review_at',
+        'earnings_review_by',
+        'earnings_review_reason',
+        'application_details',
         'agreement_start_at',
         'agreement_end_at',
         'notes',
@@ -33,6 +37,7 @@ class Partner extends Model
         'approved_by',
         'suspended_at',
         'suspended_by',
+        'suspension_reason',
     ];
 
     protected function casts(): array
@@ -40,6 +45,8 @@ class Partner extends Model
         return [
             'social_links' => 'array',
             'rate_overrides' => 'array',
+            'earnings_review_at' => 'datetime',
+            'application_details' => 'array',
             'agreement_start_at' => 'datetime',
             'agreement_end_at' => 'datetime',
             'approved_at' => 'datetime',
@@ -80,6 +87,11 @@ class Partner extends Model
     public function benefits(): HasMany
     {
         return $this->hasMany(PartnerBenefit::class);
+    }
+
+    public function commissionOverrides(): HasMany
+    {
+        return $this->hasMany(PartnerCommissionOverride::class);
     }
 
     public function benefitClaims(): HasMany
@@ -125,17 +137,49 @@ class Partner extends Model
             && (! $endDate || $at->toDateString() <= $endDate);
     }
 
-    public function rateFor(string $transactionType, ?PartnerCampaign $campaign = null): int
-    {
-        if ($campaign?->commission_bps !== null) {
+    /**
+     * The commission this partner is really on. The partner portal shows this
+     * same value, so what a partner reads is what a payment pays.
+     */
+    public function rateFor(
+        string $transactionType,
+        ?PartnerCampaign $campaign = null,
+        ?\DateTimeInterface $at = null
+    ): int {
+        $change = $this->rateChangeAt($transactionType, $at);
+        if ($change) {
+            return max(0, min(10000, (int) $change->percentage_bps));
+        }
+
+        if ($campaign?->hasApprovedRate()) {
             return max(0, min(10000, (int) $campaign->commission_bps));
         }
 
-        $override = $this->rate_overrides[strtoupper($transactionType)]
+        return $this->standardRateFor($transactionType);
+    }
+
+    /** The rate change that applies at a given moment, if there is one. */
+    public function rateChangeAt(string $transactionType, ?\DateTimeInterface $at = null): ?PartnerCommissionOverride
+    {
+        if (! $this->exists) {
+            return null;
+        }
+
+        return $this->commissionOverrides()
+            ->effectiveAt($at ?? now(), $transactionType)
+            ->orderByDesc('starts_at')
+            ->orderByDesc('id')
+            ->first();
+    }
+
+    /** The agreed rate once every temporary change is over. */
+    public function standardRateFor(string $transactionType): int
+    {
+        $rate = $this->rate_overrides[strtoupper($transactionType)]
             ?? $this->rate_overrides[strtolower($transactionType)]
             ?? null;
 
-        return max(0, min(10000, (int) ($override ?? $this->default_commission_bps)));
+        return max(0, min(10000, (int) ($rate ?? $this->default_commission_bps)));
     }
 
     public function profileImageUrl(): ?string
@@ -145,14 +189,6 @@ class Partner extends Model
             return null;
         }
 
-        if (filter_var($path, FILTER_VALIDATE_URL)) {
-            return $path;
-        }
-
-        if (str_starts_with($path, '/storage/')) {
-            return rtrim((string) config('app.url'), '/').$path;
-        }
-
-        return Storage::disk('public')->url(ltrim($path, '/'));
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 }

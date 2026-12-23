@@ -15,6 +15,42 @@ class TelescopeImportTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_portal_submits_remote_url_to_the_separate_teletyde_acquisition_path(): void
+    {
+        config()->set('services.telebot.base_url', 'https://teletyde.example');
+        config()->set('services.telebot.api_token', 'worker-token');
+        Http::fake([
+            'https://teletyde.example/api/worker/telescope/jobs' => Http::response([
+                'accepted' => true,
+                'job_id' => 'remote-url-job-1',
+                'status' => 'queued',
+            ], 202),
+        ]);
+        $movie = Movie::factory()->create();
+
+        $source = app(TelescopeImportService::class)->submitRemoteUrl($movie, [
+            'url' => 'https://media.example.test/feature-film.mp4',
+            'nbx_storage_target' => 'r2_nbx',
+            'processing' => ['mode' => 'direct_transfer'],
+            'is_active' => true,
+        ], 'movie');
+
+        $this->assertSame('telescope_remote_url', $source->type);
+        $this->assertSame('remote-url-job-1', $source->processing_job_id);
+        $this->assertSame('remote_url', $source->metadata['telescope_source_kind']);
+        $this->assertSame('direct_transfer', $source->metadata['processing']['mode']);
+        $this->assertFalse((bool) $source->is_active);
+        Http::assertSent(function ($request): bool {
+            $payload = $request->data();
+
+            return $request->url() === 'https://teletyde.example/api/worker/telescope/jobs'
+                && $payload['source_type'] === 'remote_url'
+                && $payload['url'] === 'https://media.example.test/feature-film.mp4'
+                && $payload['processing']['mode'] === 'direct_transfer'
+                && ! isset($payload['access_key'], $payload['secret_key']);
+        });
+    }
+
     public function test_portal_submits_telescope_once_without_nbx_or_storage_credentials(): void
     {
         config()->set('services.telebot.base_url', 'https://teletyde.example');
@@ -129,6 +165,45 @@ class TelescopeImportTest extends TestCase
             ->assertUnauthorized();
     }
 
+    public function test_callback_accepts_the_worker_waiting_for_media_stage(): void
+    {
+        config()->set('services.telebot.callback_secret', 'callback-secret');
+        $movie = Movie::factory()->create();
+        $source = $movie->videoSources()->create([
+            'type' => 'telescope',
+            'quality' => 'auto',
+            'is_active' => false,
+            'processing_job_id' => 'telescope-queue-stage',
+            'metadata' => [
+                'telescope_status' => 'queued',
+                'requested_active' => true,
+            ],
+        ]);
+        $payload = [
+            'event_id' => '18e05f32-5fb0-4df8-a3d2-96c2534e09a1',
+            'event_type' => 'progress',
+            'job_id' => 'telescope-queue-stage',
+            'portal_source_id' => $source->id,
+            'status' => 'waiting_for_media',
+            'progress' => 35,
+            'stage' => 'waiting_for_media',
+            'stage_progress' => 0,
+            'occurred_at' => now()->toIso8601String(),
+        ];
+        $body = json_encode($payload, JSON_UNESCAPED_SLASHES);
+        $server = [
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_X_TELETYDE_SIGNATURE' => 'sha256='.hash_hmac('sha256', $body, 'callback-secret'),
+            'HTTP_X_TELETYDE_EVENT' => $payload['event_id'],
+        ];
+
+        $this->call('POST', '/api/v1/teletyde/storage-events', [], [], [], $server, $body)
+            ->assertOk()
+            ->assertJson(['accepted' => true]);
+
+        $this->assertSame('waiting_for_media', $source->fresh()->metadata['telescope_status']);
+    }
+
     public function test_scheduled_polling_recovers_a_missed_ready_callback(): void
     {
         config()->set('services.telebot.base_url', 'https://teletyde.example');
@@ -168,6 +243,55 @@ class TelescopeImportTest extends TestCase
         $this->assertSame('ready', $source->metadata['telescope_status']);
         $this->assertSame('https://objects.example/videos/telescope/job/movie.mkv', $source->url);
         $this->assertTrue((bool) $source->is_active);
+    }
+
+    public function test_sync_activates_a_destroyed_job_when_its_verified_object_was_preserved(): void
+    {
+        config()->set('services.telebot.base_url', 'https://teletyde.example');
+        config()->set('services.telebot.api_token', 'worker-token');
+        $movie = Movie::factory()->create();
+        $source = $movie->videoSources()->create([
+            'type' => 'telescope',
+            'quality' => 'auto',
+            'format' => 'mp4',
+            'is_active' => false,
+            'processing_job_id' => 'destroyed-object-job',
+            'metadata' => [
+                'telescope_status' => 'failed',
+                'telescope_attempt' => 1,
+                'requested_active' => true,
+                'processing_contract_version' => 1,
+            ],
+        ]);
+        Http::fake([
+            'https://teletyde.example/api/worker/telescope/jobs/destroyed-object-job' => Http::response([
+                'job_id' => 'destroyed-object-job',
+                'status' => 'destroyed',
+                'attempt' => 1,
+                'progress' => 100,
+                'bytes_total' => 6000000,
+                'bytes_transferred' => 6000000,
+                'result' => [
+                    'storage_target' => 'r2_nbx',
+                    'bucket' => 'nbx',
+                    'object_key' => 'videos/telescope/destroyed/movie.mp4',
+                    'public_url' => 'https://objects.example/videos/telescope/destroyed/movie.mp4',
+                    'bytes' => 6000000,
+                ],
+                'processing_result' => [
+                    'output_size' => 6000000,
+                    'validation' => ['passed' => true],
+                    'output_probe' => ['duration_seconds' => 120],
+                ],
+            ]),
+        ]);
+
+        $updated = app(TelescopeImportService::class)->sync($source);
+
+        $this->assertSame('ready', $updated->metadata['telescope_status']);
+        $this->assertSame('destroyed', $updated->metadata['telescope_remote_status']);
+        $this->assertSame('https://objects.example/videos/telescope/destroyed/movie.mp4', $updated->url);
+        $this->assertTrue((bool) $updated->is_active);
     }
 
     public function test_late_progress_callback_cannot_downgrade_a_ready_source(): void

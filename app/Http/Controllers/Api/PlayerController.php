@@ -10,8 +10,10 @@ use App\Models\PlayerPreference;
 use App\Models\TVShow;
 use App\Models\WatchHistory;
 use App\Services\BunnyStreamClientService;
+use App\Services\CatalogVisibilityService;
 use App\Services\CdnMediaClientService;
 use App\Services\CdnPlaybackReadinessService;
+use App\Services\Media\PlaybackUrlResolver;
 use App\Services\MediaAccessService;
 use App\Services\MediaSourceSelectionService;
 use Illuminate\Http\Request;
@@ -198,6 +200,7 @@ class PlayerController extends Controller
         if ($mediaType === 'TV_SHOW') {
             // Try TVShow first if media_type is TV_SHOW
             $tvShow = TVShow::where('is_active', true)
+                ->visibleOnCurrentPlatform()
                 ->with(['genres', 'vj', 'category'])
                 ->where(function ($query) use ($id) {
                     $query->where('id', $id)
@@ -228,6 +231,7 @@ class PlayerController extends Controller
         } else {
             // Try Movie first if media_type is MOVIE or not specified
             $movie = Movie::where('is_active', true)
+                ->visibleOnCurrentPlatform()
                 ->with(['genres', 'vj', 'category'])
                 ->where(function ($query) use ($id) {
                     $query->where('id', $id)
@@ -240,6 +244,7 @@ class PlayerController extends Controller
             // switch to the real TV show before source and episode selection.
             if ($movie && strtoupper((string) $movie->media_type) === 'SERIES') {
                 $canonicalTvShow = TVShow::where('is_active', true)
+                    ->visibleOnCurrentPlatform()
                     ->with(['genres', 'vj', 'category'])
                     ->where('slug', $movie->slug)
                     ->first();
@@ -273,6 +278,7 @@ class PlayerController extends Controller
             if ($mediaType === 'TV_SHOW') {
                 // Try Movie as fallback
                 $movie = Movie::where('is_active', true)
+                    ->visibleOnCurrentPlatform()
                     ->with(['genres', 'vj', 'category'])
                     ->where(function ($query) use ($id) {
                         $query->where('id', $id)
@@ -286,6 +292,7 @@ class PlayerController extends Controller
             } else {
                 // Try TVShow as fallback
                 $tvShow = TVShow::where('is_active', true)
+                    ->visibleOnCurrentPlatform()
                     ->with(['genres', 'vj', 'category'])
                     ->where(function ($query) use ($id) {
                         $query->where('id', $id)
@@ -328,14 +335,14 @@ class PlayerController extends Controller
         if ($episodeId) {
             if ($isTVShow) {
                 $tvShowId = $tvShow->id;
-                $episode = Episode::where('id', $episodeId)
+                $episode = Episode::where('id', $episodeId)->where('is_active', true)
                     ->whereHas('season', function ($q) use ($tvShowId) {
                         $q->where('tv_show_id', $tvShowId);
                     })
                     ->first();
             } else {
                 $movieId = is_object($movie) ? $movie->id : $movie;
-                $episode = Episode::where('id', $episodeId)
+                $episode = Episode::where('id', $episodeId)->where('is_active', true)
                     ->whereHas('season', function ($q) use ($movieId) {
                         $q->where('media_id', $movieId);
                     })
@@ -347,35 +354,10 @@ class PlayerController extends Controller
             $episode = $this->resolveTvShowEpisode($tvShow, $user);
         }
 
-        // Debug: Log user authentication status
-        if ($isTVShow && $tvShow->is_premium) {
-            Log::info('PlayerController access check', [
-                'user_id' => $user ? $user->id : null,
-                'user_email' => $user ? $user->email : null,
-                'tv_show_id' => $tvShow->id,
-                'tv_show_slug' => $tvShow->slug,
-                'is_premium' => $tvShow->is_premium,
-                'is_free' => $tvShow->is_free,
-                'authenticated' => $user !== null,
-            ]);
-        }
-
         // Check if content is free first (before access check)
         $isFree = $isTVShow ? $tvShow->is_free : $movie->is_free;
 
         $accessInfo = $this->checkAccessDetailed($movie, $user, $isTVShow ? $tvShow : null);
-
-        // Debug: Log access result
-        if ($isTVShow && $tvShow->is_premium && $user) {
-            Log::info('PlayerController subscription check result', [
-                'user_id' => $user->id,
-                'tv_show_id' => $tvShow->id,
-                'is_premium' => $tvShow->is_premium,
-                'has_access' => $accessInfo['has_access'],
-                'access_type' => $accessInfo['access_type'] ?? null,
-                'reason' => $accessInfo['reason'] ?? null,
-            ]);
-        }
 
         // For free content, allow access even if user is not authenticated
         // But still check access for other content types
@@ -460,11 +442,8 @@ class PlayerController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
 
         // Get all active subtitles
@@ -502,11 +481,26 @@ class PlayerController extends Controller
             $videoUrl = $originalVideoUrl;
         }
 
-        // No default video - return error if no source available
+        // No default video - return error if no source available.
+        // TMDB imports create every episode, so this usually means "coming soon":
+        // include enough context for clients to say so and offer nearby episodes.
         if (empty($videoUrl)) {
+            $pendingEpisode = $isTVShow && $tvShow && $episode;
+
             return response()->json([
                 'error' => 'No video source available',
                 'requiresVideoSource' => true,
+                'code' => 'VIDEO_SOURCE_PENDING',
+                'media_type' => $isTVShow ? 'TV_SHOW' : 'MOVIE',
+                'title' => $isTVShow ? $tvShow->title : ($movie->title ?? null),
+                'poster' => $getImageUrl($isTVShow ? $tvShow->backdrop : ($movie->backdrop ?? null)),
+                'episode' => $pendingEpisode ? $this->formatEpisodeReference($episode) : null,
+                'previousEpisode' => $pendingEpisode
+                    ? $this->formatEpisodeReference($this->resolvePreviousEpisode($tvShow, $episode))
+                    : null,
+                'nextEpisode' => $pendingEpisode
+                    ? $this->formatEpisodeReference($this->resolveNextEpisode($tvShow, $episode))
+                    : null,
             ], 404);
         }
 
@@ -623,15 +617,19 @@ class PlayerController extends Controller
             ->values()
             ->toArray();
 
-        Log::info('Player playback response prepared', [
-            'media_id' => $isTVShow ? $tvShow->id : $movie->id,
-            'episode_id' => $episode?->id,
-            'playback_type' => $playback['type'] ?? 'legacy-mp4',
-            'playback_url' => $playback['url'] ?? $videoUrl,
-            'hls_master_url' => $playback['hls_master_url'] ?? null,
-            'mp4_play_url' => $playback['mp4_play_url'] ?? ($playback['mp4_url'] ?? null),
-            'download_url' => $playback['download_url'] ?? null,
-        ]);
+        // The player endpoint is high-volume. Keep this diagnostic opt-in so
+        // healthy playback does not create a production log line per request.
+        if ((bool) config('services.playback.log_response_metadata', false)) {
+            Log::debug('Player playback response prepared', [
+                'media_id' => $isTVShow ? $tvShow->id : $movie->id,
+                'episode_id' => $episode?->id,
+                'playback_type' => $playback['type'] ?? 'legacy-mp4',
+                'playback_url' => $playback['url'] ?? $videoUrl,
+                'hls_master_url' => $playback['hls_master_url'] ?? null,
+                'mp4_play_url' => $playback['mp4_play_url'] ?? ($playback['mp4_url'] ?? null),
+                'download_url' => $playback['download_url'] ?? null,
+            ]);
+        }
 
         $resumeEntry = $user
             ? WatchHistory::query()
@@ -645,18 +643,32 @@ class PlayerController extends Controller
         $nextEpisode = $isTVShow && $episode && $tvShow
             ? $this->resolveNextEpisode($tvShow, $episode)
             : null;
+        $previousEpisode = $isTVShow && $episode && $tvShow
+            ? $this->resolvePreviousEpisode($tvShow, $episode)
+            : null;
+        $upcomingEpisode = $isTVShow && $episode && $tvShow
+            ? $this->resolveUpcomingEpisode($tvShow, $episode)
+            : null;
         $playbackMarkers = $this->mergePlaybackMarkers(
             is_array($playback) ? ($playback['markers'] ?? null) : null,
             $databaseMarkers
         );
 
+        // Resolve only after selection, manifest lookup and internal download sync.
+        $playbackUrls = app(PlaybackUrlResolver::class);
+
+        $lease = $user ? app(\App\Services\PlaybackLeaseService::class)->reserve(
+            $request, $user, (int) ($isTVShow ? $tvShow->id : $movie->id), $isTVShow ? 'TV_SHOW' : 'MOVIE', $episode?->id ?? null,
+        ) : null;
         return response()->json([
+            'playback_session' => $lease ? ['id' => $lease->session_uuid, 'heartbeat_seconds' => 30, 'ttl_seconds' => max(60, (int) app(\App\Services\DeviceSettings::class)->get('stream_ttl_seconds'))] : null,
             'movie' => [
                 'id' => $isTVShow ? $tvShow->id : $movie->id,
                 'title' => $isTVShow ? $tvShow->title : $movie->title,
                 'thumbnail' => $getImageUrl($isTVShow ? $tvShow->thumbnail : $movie->thumbnail),
                 'backdrop' => $getImageUrl($isTVShow ? $tvShow->backdrop : $movie->backdrop),
                 'download_enabled' => $isTVShow ? $tvShow->download_enabled : $movie->download_enabled,
+                ...$this->playerTitleFacts($isTVShow ? $tvShow : ($movie instanceof Movie ? $movie : null)),
             ],
             'episode' => $episode ? [
                 'id' => $episode->id,
@@ -664,6 +676,9 @@ class PlayerController extends Controller
                 'title' => $episode->title,
                 'download_enabled' => $episode->download_enabled,
                 'seasonNumber' => $episode->season?->number,
+                'description' => $episode->description,
+                'thumbnail' => $getImageUrl($episode->thumbnail),
+                'duration' => $episode->duration,
             ] : null,
             'nextEpisode' => $nextEpisode ? [
                 'id' => $nextEpisode->id,
@@ -673,16 +688,24 @@ class PlayerController extends Controller
                 'seasonNumber' => $nextEpisode->season?->number,
                 'thumbnail' => $getImageUrl($nextEpisode->thumbnail),
             ] : null,
-            'videoUrl' => $videoUrl,
-            'videoSources' => $videoSources->values()->toArray(), // All available sources for quality switching
-            'preferred_source' => $preferredSource,
-            'source_candidates' => $sourceCandidates,
+            'previousEpisode' => $previousEpisode ? [
+                ...$this->formatEpisodeReference($previousEpisode),
+                'thumbnail' => $getImageUrl($previousEpisode->thumbnail),
+            ] : null,
+            'upcomingEpisode' => $upcomingEpisode ? [
+                ...$this->formatEpisodeReference($upcomingEpisode),
+                'available' => $nextEpisode !== null && $upcomingEpisode->id === $nextEpisode->id,
+            ] : null,
+            'videoUrl' => $playbackUrls->resolve($videoUrl),
+            'videoSources' => $playbackUrls->resolvePlayback($videoSources->values()->toArray()), // All available sources for quality switching
+            'preferred_source' => $playbackUrls->resolvePlayback($preferredSource),
+            'source_candidates' => $playbackUrls->resolvePlayback($sourceCandidates),
             'available_qualities' => $availableQualities,
             'subtitles' => $subtitles->values()->toArray(), // All available subtitles
             'duration' => $duration, // Duration in seconds
             'poster' => $getImageUrl($isTVShow ? $tvShow->backdrop : $movie->backdrop) ?? $getImageUrl($isTVShow ? $tvShow->thumbnail : $movie->thumbnail), // Use backdrop as poster, fallback to thumbnail
             'downloadSources' => $downloadSources,
-            'playback' => $playback,
+            'playback' => $playbackUrls->resolvePlayback($playback),
             'playbackMarkers' => $playbackMarkers,
             'playbackChapters' => $playbackMarkers['chapters'] ?? [],
             'thumbnailTrack' => $playback['thumbnails'] ?? null,
@@ -728,8 +751,8 @@ class PlayerController extends Controller
 
         $mediaType = (string) $request->media_type;
         $mediaExists = $mediaType === 'TV_SHOW'
-            ? TVShow::whereKey($request->media_id)->exists()
-            : Movie::whereKey($request->media_id)->exists();
+            ? TVShow::query()->visibleOnCurrentPlatform()->whereKey($request->media_id)->exists()
+            : Movie::query()->visibleOnCurrentPlatform()->whereKey($request->media_id)->exists();
 
         if (! $mediaExists) {
             return response()->json(['error' => 'Media not found'], 422);
@@ -800,8 +823,23 @@ class PlayerController extends Controller
         }
 
         $history = WatchHistory::where('user_id', $user->id)
+            // History needs the actual title before it can apply the policy.
+            // The platform scope otherwise turns a blocked relation into null,
+            // which used to be treated as safe and leaked the history entry.
+            ->with([
+                'media' => fn ($query) => $query->withoutGlobalScopes(),
+                'tvShow' => fn ($query) => $query->withoutGlobalScopes(),
+                'episode.season.tvShow' => fn ($query) => $query->withoutGlobalScopes(),
+            ])
             ->orderBy('last_watched_at', 'desc')
             ->get()
+            ->filter(function (WatchHistory $item): bool {
+                $content = $item->media_type === 'TV_SHOW'
+                    ? ($item->episode?->season?->tvShow ?? $item->tvShow)
+                    : $item->media;
+
+                return $content && app(CatalogVisibilityService::class)->isVisible($content);
+            })
             ->map(function ($item) {
                 return [
                     'id' => $item->id,
@@ -880,6 +918,9 @@ class PlayerController extends Controller
         $session = PlaybackSession::firstOrNew([
             'session_uuid' => $validated['session_uuid'],
         ]);
+
+        if ($session->exists && $session->user_id !== $user?->id) abort(404);
+        if ($session->exists && $session->device_session_id) abort(409);
 
         $lifecycle = (string) ($validated['lifecycle'] ?? 'heartbeat');
         $currentTime = (float) ($validated['current_time'] ?? 0);
@@ -984,6 +1025,7 @@ class PlayerController extends Controller
 
             if ($lastWatchedEpisodeId) {
                 $lastWatchedEpisode = Episode::query()
+                    ->where('episodes.is_active', true)
                     ->select('episodes.*')
                     ->join('seasons', 'seasons.id', '=', 'episodes.season_id')
                     ->where('seasons.tv_show_id', $tvShow->id)
@@ -997,6 +1039,7 @@ class PlayerController extends Controller
         }
 
         $firstPlayableEpisode = Episode::query()
+            ->where('episodes.is_active', true)
             ->select('episodes.*')
             ->join('seasons', 'seasons.id', '=', 'episodes.season_id')
             ->where('seasons.tv_show_id', $tvShow->id)
@@ -1015,12 +1058,135 @@ class PlayerController extends Controller
         }
 
         return Episode::query()
+            ->where('episodes.is_active', true)
             ->select('episodes.*')
             ->join('seasons', 'seasons.id', '=', 'episodes.season_id')
             ->where('seasons.tv_show_id', $tvShow->id)
             ->orderBy('seasons.number')
             ->orderBy('episodes.number')
             ->first();
+    }
+
+    /**
+     * Nearest earlier episode that has a playable source.
+     */
+    private function resolvePreviousEpisode(TVShow $tvShow, Episode $currentEpisode): ?Episode
+    {
+        $currentEpisode->loadMissing('season');
+        $seasonNumber = $currentEpisode->season?->number;
+
+        if ($seasonNumber === null) {
+            return null;
+        }
+
+        return Episode::query()
+            ->with('season')
+            ->where('episodes.is_active', true)
+            ->select('episodes.*')
+            ->join('seasons', 'seasons.id', '=', 'episodes.season_id')
+            ->where('seasons.tv_show_id', $tvShow->id)
+            ->where(function ($query) use ($seasonNumber, $currentEpisode) {
+                $query->where('seasons.number', '<', $seasonNumber)
+                    ->orWhere(function ($sameSeasonQuery) use ($seasonNumber, $currentEpisode) {
+                        $sameSeasonQuery->where('seasons.number', '=', $seasonNumber)
+                            ->where('episodes.number', '<', $currentEpisode->number);
+                    });
+            })
+            ->where(function ($query) {
+                $query->whereNotNull('episodes.video_url')
+                    ->orWhereHas('videoSources', function ($sourceQuery) {
+                        $sourceQuery->where('is_active', true);
+                    });
+            })
+            ->orderByDesc('seasons.number')
+            ->orderByDesc('episodes.number')
+            ->first();
+    }
+
+    /**
+     * The episode directly after the current one, whether or not it can play yet.
+     * Clients compare it with nextEpisode to explain "coming soon" gaps.
+     */
+    private function resolveUpcomingEpisode(TVShow $tvShow, Episode $currentEpisode): ?Episode
+    {
+        $currentEpisode->loadMissing('season');
+        $seasonNumber = $currentEpisode->season?->number;
+
+        if ($seasonNumber === null) {
+            return null;
+        }
+
+        return Episode::query()
+            ->with('season')
+            ->where('episodes.is_active', true)
+            ->select('episodes.*')
+            ->join('seasons', 'seasons.id', '=', 'episodes.season_id')
+            ->where('seasons.tv_show_id', $tvShow->id)
+            ->where(function ($query) use ($seasonNumber, $currentEpisode) {
+                $query->where('seasons.number', '>', $seasonNumber)
+                    ->orWhere(function ($sameSeasonQuery) use ($seasonNumber, $currentEpisode) {
+                        $sameSeasonQuery->where('seasons.number', '=', $seasonNumber)
+                            ->where('episodes.number', '>', $currentEpisode->number);
+                    });
+            })
+            ->orderBy('seasons.number')
+            ->orderBy('episodes.number')
+            ->first();
+    }
+
+    /**
+     * @return array{id: int, number: int, title: string, seasonNumber: int|null}|null
+     */
+    private function formatEpisodeReference(?Episode $episode): ?array
+    {
+        if (! $episode) {
+            return null;
+        }
+
+        $episode->loadMissing('season');
+
+        return [
+            'id' => $episode->id,
+            'number' => $episode->number,
+            'title' => $episode->title,
+            'seasonNumber' => $episode->season?->number,
+        ];
+    }
+
+    /**
+     * Synopsis, maturity certificate and catalogue facts shown by the TV player's
+     * pause screen and rating advisory. Never allowed to break playback.
+     *
+     * @return array<string, mixed>
+     */
+    private function playerTitleFacts(Movie|TVShow|null $content): array
+    {
+        if (! $content) {
+            return [];
+        }
+
+        try {
+            $releaseDate = $content->release_date;
+            $year = $releaseDate instanceof \DateTimeInterface
+                ? (int) $releaseDate->format('Y')
+                : (is_string($releaseDate) && preg_match('/^(\d{4})/', $releaseDate, $match) ? (int) $match[1] : null);
+
+            return [
+                'description' => $content->description,
+                'certificate' => $content->certificate ?: null,
+                'year' => $year,
+                'genres' => $content->genres->pluck('name')->filter()->values()->all(),
+                'vj' => $content->vj?->name,
+            ];
+        } catch (\Throwable $exception) {
+            Log::warning('Player title facts unavailable', [
+                'content_type' => $content::class,
+                'content_id' => $content->id ?? null,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return [];
+        }
     }
 
     private function resolveNextEpisode(TVShow $tvShow, Episode $currentEpisode): ?Episode
@@ -1034,6 +1200,7 @@ class PlayerController extends Controller
 
         return Episode::query()
             ->with('season')
+            ->where('episodes.is_active', true)
             ->select('episodes.*')
             ->join('seasons', 'seasons.id', '=', 'episodes.season_id')
             ->where('seasons.tv_show_id', $tvShow->id)
@@ -2140,12 +2307,7 @@ class PlayerController extends Controller
             return false;
         }
 
-        $activeSubscriptions = \App\Models\UserSubscription::query()
-            ->with('subscriptionPlan')
-            ->where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->where('expires_at', '>', now())
-            ->get();
+        $activeSubscriptions = collect([app(\App\Services\DeviceAccessPolicy::class)->subscription($user)])->filter();
 
         foreach ($activeSubscriptions as $subscription) {
             $durationDays = (int) ($subscription->subscriptionPlan?->duration_days ?? 0);

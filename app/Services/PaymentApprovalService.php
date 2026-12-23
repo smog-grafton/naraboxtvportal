@@ -7,15 +7,12 @@ use App\Models\Payment;
 use App\Models\PaymentTransaction;
 use App\Models\UserPurchase;
 use App\Models\UserRental;
-use App\Models\UserSubscription;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class PaymentApprovalService
 {
-    /**
-     * Grant access when a transaction is approved (subscription, rent, buy).
-     * Updates user, creates UserSubscription/UserRental/UserPurchase.
-     */
+    /** Grant the value of one already-verified financial transaction once. */
     public static function grantAccess(PaymentTransaction $transaction): void
     {
         static::grantAccessForTransaction($transaction, false);
@@ -23,112 +20,116 @@ class PaymentApprovalService
 
     private static function grantAccessForTransaction(PaymentTransaction $transaction, bool $skipTransactionUpdate = false): void
     {
-        DB::transaction(function () use (&$transaction, $skipTransactionUpdate): void {
-            $transaction = PaymentTransaction::with(['user', 'transactionable', 'subscriptionPlan', 'paymentGateway'])
+        DB::transaction(function () use ($transaction, $skipTransactionUpdate): void {
+            $payment = PaymentTransaction::query()
+                ->with(['user', 'transactionable', 'subscriptionPlan', 'paymentGateway'])
                 ->lockForUpdate()
                 ->findOrFail($transaction->id);
-            if ($transaction->access_granted_at) {
+
+            // Delivery is idempotent at the financial transaction, not at an
+            // unrelated retry relationship. Two provider debits must retain two
+            // customer resolutions even if one was originally a retry.
+            if ($payment->access_granted_at || in_array($payment->fulfillment_status, ['duplicate', 'requires_review'], true)) {
                 return;
             }
 
-            $user = $transaction->user;
-
-            if ($transaction->type === 'RENT' && $transaction->transactionable) {
-                $existingRental = UserRental::where('user_id', $user->id)
-                    ->where('rentable_type', get_class($transaction->transactionable))
-                    ->where('rentable_id', $transaction->transactionable->id)
+            $granted = true;
+            if ($payment->type === 'RENT' && $payment->transactionable) {
+                $existing = UserRental::query()
+                    ->where('user_id', $payment->user_id)
+                    ->where('rentable_type', $payment->transactionable::class)
+                    ->where('rentable_id', $payment->transactionable->id)
                     ->where('is_active', true)
+                    ->lockForUpdate()
                     ->first();
-
-                if ($existingRental) {
-                    $existingRental->update(['expires_at' => now()->addDays(30)]);
+                if ($existing) {
+                    $base = $existing->expires_at?->gt(now()) ? $existing->expires_at->copy() : now();
+                    $existing->update(['expires_at' => $base->addDays(30)]);
                 } else {
                     UserRental::create([
-                        'user_id' => $user->id,
-                        'rentable_type' => get_class($transaction->transactionable),
-                        'rentable_id' => $transaction->transactionable->id,
-                        'transaction_id' => $transaction->id,
+                        'user_id' => $payment->user_id,
+                        'rentable_type' => $payment->transactionable::class,
+                        'rentable_id' => $payment->transactionable->id,
+                        'transaction_id' => $payment->id,
                         'rented_at' => now(),
                         'expires_at' => now()->addDays(30),
                         'is_active' => true,
                     ]);
                 }
-            } elseif ($transaction->type === 'BUY' && $transaction->transactionable) {
-                $existingPurchase = UserPurchase::where('user_id', $user->id)
-                    ->where('purchasable_type', get_class($transaction->transactionable))
-                    ->where('purchasable_id', $transaction->transactionable->id)
+            } elseif ($payment->type === 'BUY' && $payment->transactionable) {
+                $existing = UserPurchase::query()
+                    ->where('user_id', $payment->user_id)
+                    ->where('purchasable_type', $payment->transactionable::class)
+                    ->where('purchasable_id', $payment->transactionable->id)
+                    ->lockForUpdate()
                     ->first();
-
-                if (! $existingPurchase) {
-                    UserPurchase::create([
-                        'user_id' => $user->id,
-                        'purchasable_type' => get_class($transaction->transactionable),
-                        'purchasable_id' => $transaction->transactionable->id,
-                        'transaction_id' => $transaction->id,
-                        'purchased_at' => now(),
+                if ($existing) {
+                    // A second independent permanent-purchase debit cannot be
+                    // silently called fulfilled. Preserve the financial record
+                    // and route it to an explicit refund/compensation review.
+                    $payment->update([
+                        'fulfillment_status' => 'requires_review',
+                        'notes' => trim(($payment->notes ? $payment->notes."\n" : '')
+                            .'Successful duplicate permanent purchase requires customer resolution.'),
+                        'meta' => array_merge($payment->meta ?? [], [
+                            'duplicate_charge_review_required' => true,
+                            'duplicate_charge_reviewed_at' => null,
+                        ]),
                     ]);
+                    return;
                 }
-            } elseif ($transaction->type === 'SUBSCRIPTION' && $transaction->subscriptionPlan) {
-                $subscription = UserSubscription::where('user_id', $user->id)
-                    ->where('status', 'ACTIVE')
-                    ->first();
-
-                $startDate = $subscription && $subscription->expires_at > now()
-                    ? $subscription->expires_at
-                    : now();
-
-                if ($subscription) {
-                    $subscription->update([
-                        'subscription_plan_id' => $transaction->subscription_plan_id,
-                        'transaction_id' => $transaction->id,
-                        'started_at' => $startDate,
-                        'expires_at' => $startDate->copy()->addDays($transaction->subscriptionPlan->duration_days),
-                        'status' => 'ACTIVE',
-                    ]);
-                } else {
-                    UserSubscription::create([
-                        'user_id' => $user->id,
-                        'subscription_plan_id' => $transaction->subscription_plan_id,
-                        'transaction_id' => $transaction->id,
-                        'started_at' => $startDate,
-                        'expires_at' => $startDate->copy()->addDays($transaction->subscriptionPlan->duration_days),
-                        'status' => 'ACTIVE',
-                    ]);
-                }
-
-                // users.plan is now varchar - store subscription plan name
-                $user->update([
-                    'plan' => $transaction->subscriptionPlan->name,
-                    'plan_status' => 'ACTIVE',
-                    'renewal_date' => $startDate->copy()->addDays($transaction->subscriptionPlan->duration_days),
+                UserPurchase::create([
+                    'user_id' => $payment->user_id,
+                    'purchasable_type' => $payment->transactionable::class,
+                    'purchasable_id' => $payment->transactionable->id,
+                    'transaction_id' => $payment->id,
+                    'purchased_at' => now(),
+                ]);
+            } elseif ($payment->type === 'SUBSCRIPTION' && $payment->subscriptionPlan) {
+                app(SubscriptionEntitlementService::class)->fulfilPaidPayment($payment);
+            } else {
+                $granted = false;
+                $payment->update([
+                    'fulfillment_status' => 'requires_review',
+                    'notes' => trim(($payment->notes ? $payment->notes."\n" : '')
+                        .'Successful payment has no resolvable entitlement target.'),
                 ]);
             }
 
-            $transaction->update(array_filter([
+            if (! $granted) {
+                return;
+            }
+
+            $payment->update(array_filter([
                 'status' => $skipTransactionUpdate ? null : 'SUCCESS',
                 'access_granted_at' => now(),
-            ], fn ($value) => $value !== null));
+                'fulfillment_status' => 'granted',
+            ], static fn ($value) => $value !== null));
 
-            app(PartnerBenefitService::class)->markPaymentBenefitRedeemed($transaction);
+            app(PartnerBenefitService::class)->markPaymentBenefitRedeemed($payment);
+            app(RevenueAllocationService::class)->allocateFromTransaction($payment);
 
-            app(RevenueAllocationService::class)->allocateFromTransaction($transaction);
-
-            event(new PaymentSucceeded($transaction->fresh(['user', 'subscriptionPlan', 'transactionable', 'paymentGateway'])));
-        });
+            $eventPayment = $payment->fresh(['user', 'subscriptionPlan', 'transactionable', 'paymentGateway']);
+            DB::afterCommit(function () use ($eventPayment): void {
+                try {
+                    event(new PaymentSucceeded($eventPayment));
+                } catch (\Throwable $exception) {
+                    Log::error('payment.success_communication_failed', [
+                        'transaction_id' => $eventPayment->id,
+                        'error' => $exception->getMessage(),
+                    ]);
+                }
+            });
+        }, 3);
     }
 
-    /**
-     * When Payment (manual proof) is approved: sync transaction, grant access.
-     * Also runs grant logic if transaction was already SUCCESS but subscription wasn't created (retroactive fix).
-     */
+    /** A verified manual payment remains a real financial transaction workflow. */
     public static function approvePayment(Payment $payment): void
     {
         $transaction = $payment->transaction;
         if (! $transaction) {
             return;
         }
-
-        // Always run grant logic - handles both new approvals and retroactive (transaction SUCCESS but no subscription)
         static::grantAccessForTransaction($transaction, $transaction->status === 'SUCCESS');
         $payment->update([
             'status' => 'APPROVED',
@@ -137,9 +138,6 @@ class PaymentApprovalService
         ]);
     }
 
-    /**
-     * When PaymentTransaction status set to SUCCESS: sync Payment, grant access.
-     */
     public static function approveTransaction(PaymentTransaction $transaction): void
     {
         $payment = $transaction->payment;
@@ -150,7 +148,6 @@ class PaymentApprovalService
                 'approved_at' => now(),
             ]);
         }
-
         static::grantAccessForTransaction($transaction, $transaction->status === 'SUCCESS');
     }
 }

@@ -166,7 +166,12 @@ class CreatorWalletService
 
     public function completeReservation(User $user, int $amountMinor, string $withdrawalReference): void
     {
-        DB::transaction(function () use ($user, $amountMinor, $withdrawalReference) {
+        $this->completeReservationWithFee($user, $amountMinor, 0, $withdrawalReference);
+    }
+
+    public function completeReservationWithFee(User $user, int $amountMinor, int $feeMinor, string $withdrawalReference): void
+    {
+        DB::transaction(function () use ($user, $amountMinor, $feeMinor, $withdrawalReference) {
             $this->post(
                 $user,
                 -$amountMinor,
@@ -184,6 +189,62 @@ class CreatorWalletService
                 "withdrawal:{$withdrawalReference}:paid-credit",
                 'creator_withdrawal',
                 $withdrawalReference
+            );
+            if ($feeMinor > 0) {
+                $this->post(
+                    $user,
+                    -$feeMinor,
+                    'withdrawal_fee',
+                    'paid',
+                    "withdrawal:{$withdrawalReference}:fee",
+                    'creator_withdrawal',
+                    $withdrawalReference,
+                    'Creator withdrawal processing fee retained by NaraBox.',
+                    ['fee_amount_minor' => $feeMinor]
+                );
+            }
+        });
+    }
+
+    public function adjust(
+        User $user,
+        int $signedAmountMinor,
+        string $reason,
+        ?string $internalNote,
+        User $admin,
+        ?string $category = null,
+        ?string $reference = null
+    ): CreatorLedgerEntry {
+        if ($signedAmountMinor === 0) {
+            throw ValidationException::withMessages(['amount' => ['Enter a positive adjustment amount.']]);
+        }
+
+        return DB::transaction(function () use ($user, $signedAmountMinor, $reason, $internalNote, $admin, $category, $reference): CreatorLedgerEntry {
+            $wallet = CreatorWallet::query()->where('user_id', $user->id)->lockForUpdate()->first()
+                ?: $this->wallet($user);
+            $available = (int) CreatorLedgerEntry::query()
+                ->where('wallet_id', $wallet->id)
+                ->where('status', 'posted')
+                ->where('bucket', 'available')
+                ->whereNotIn('reference_type', [PartnerEarning::class, 'partner_withdrawal', 'partner_adjustment'])
+                ->sum('amount_minor');
+            if ($signedAmountMinor < 0 && $available < abs($signedAmountMinor)) {
+                throw ValidationException::withMessages([
+                    'amount' => ['A debit cannot exceed the available creator balance.'],
+                ]);
+            }
+
+            return $this->post(
+                $user,
+                $signedAmountMinor,
+                $signedAmountMinor > 0 ? 'manual_adjustment_credit' : 'manual_adjustment_debit',
+                'available',
+                'creator-adjustment:'.($reference ?: \Illuminate\Support\Str::uuid()),
+                'creator_adjustment',
+                $reference ?: (string) \Illuminate\Support\Str::uuid(),
+                $reason,
+                array_filter(['category' => $category, 'internal_note' => $internalNote]),
+                $admin
             );
         });
     }

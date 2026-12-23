@@ -16,15 +16,12 @@ use App\Services\CreatorIdentityService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class CreatorController extends Controller
 {
-    public function __construct(private readonly CreatorIdentityService $identity)
-    {
-    }
+    public function __construct(private readonly CreatorIdentityService $identity) {}
 
     public function getApplication(Request $request): JsonResponse
     {
@@ -375,7 +372,7 @@ class CreatorController extends Controller
                     'creator_application_information_submitted',
                     'Creator information ready for review',
                     "{$application->display_name} submitted the requested information.",
-                    rtrim((string) config('app.url'), "/")."/admin/creator-applications/{$application->id}",
+                    rtrim((string) config('app.url'), '/')."/admin/creator-applications/{$application->id}",
                     [
                         'application_id' => $application->id,
                         'action_label' => 'Review application',
@@ -453,7 +450,7 @@ class CreatorController extends Controller
             'website_url' => $application->website_url,
             'social_links' => $application->social_links ?? [],
             'bio' => $application->bio,
-            'profile_image' => $application->profile_image ? Storage::disk('public')->url($application->profile_image) : null,
+            'profile_image' => app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($application->profile_image),
             'genres' => $application->genres ?? [],
             'status' => $application->status,
             'status_message' => $this->statusMessage($application),

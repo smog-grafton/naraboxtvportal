@@ -3,8 +3,8 @@
 namespace App\Services;
 
 use App\Jobs\SendTemplatedEmailJob;
-use App\Models\CommunicationCampaign;
 use App\Mail\RenderedTemplateMail;
+use App\Models\CommunicationCampaign;
 use App\Models\CommunicationLog;
 use App\Models\CommunicationRecipient;
 use App\Models\EmailTemplate;
@@ -23,30 +23,40 @@ class CommunicationService
         ?int $campaignId = null,
         ?int $recipientId = null
     ): CommunicationLog {
-        $rendered = $this->renderTemplate($templateName, $data);
-
         $log = CommunicationLog::create([
             'communication_campaign_id' => $campaignId,
             'communication_recipient_id' => $recipientId,
             'user_id' => $userId,
             'channel' => 'email',
             'recipient' => $to,
-            'subject' => $rendered['subject'],
             'template_name' => $templateName,
             'status' => 'pending',
         ]);
 
-        SendTemplatedEmailJob::dispatch(
-            to: $to,
-            templateName: $templateName,
-            data: $data,
-            userId: $userId,
-            campaignId: $campaignId,
-            recipientId: $recipientId,
-            logId: $log->id,
-        )->onQueue('communications');
+        try {
+            $rendered = $this->renderTemplate($templateName, $data);
+            $log->update(['subject' => $rendered['subject']]);
 
-        return $log;
+            SendTemplatedEmailJob::dispatch(
+                to: $to,
+                templateName: $templateName,
+                data: $data,
+                userId: $userId,
+                campaignId: $campaignId,
+                recipientId: $recipientId,
+                logId: $log->id,
+            );
+        } catch (\Throwable $exception) {
+            $log->update([
+                'status' => 'failed',
+                'error_message' => $exception->getMessage(),
+                'failed_at' => now(),
+            ]);
+
+            throw $exception;
+        }
+
+        return $log->fresh();
     }
 
     public function deliverTemplatedEmail(
@@ -58,8 +68,6 @@ class CommunicationService
         ?int $recipientId = null,
         ?int $logId = null
     ): CommunicationLog {
-        $rendered = $this->renderTemplate($templateName, $data);
-
         $log = $logId
             ? CommunicationLog::query()->findOrFail($logId)
             : CommunicationLog::create([
@@ -68,12 +76,13 @@ class CommunicationService
                 'user_id' => $userId,
                 'channel' => 'email',
                 'recipient' => $to,
-                'subject' => $rendered['subject'],
                 'template_name' => $templateName,
                 'status' => 'pending',
             ]);
 
         try {
+            $rendered = $this->renderTemplate($templateName, $data);
+            $log->update(['subject' => $rendered['subject']]);
             $this->applySmtpConfig();
 
             Mail::to($to)->send(new RenderedTemplateMail(
@@ -115,6 +124,14 @@ class CommunicationService
                     'error_message' => $exception->getMessage(),
                 ]);
             }
+
+            if ($campaignId) {
+                $this->syncCampaignProgress($campaignId);
+            }
+
+            // A failed SMTP attempt must remain observable in communication_logs
+            // and also fail the queued job so Laravel performs its configured retry.
+            throw $exception;
         }
 
         if ($campaignId) {
@@ -137,7 +154,7 @@ class CommunicationService
 
     public function unsubscribeUrlFor(User $user): string
     {
-        return rtrim((string) config('app.url'), '/') . '/api/v1/notifications/preferences/unsubscribe?token=' . $user->marketing_opt_in_token;
+        return rtrim((string) config('app.url'), '/').'/api/v1/notifications/preferences/unsubscribe?token='.$user->marketing_opt_in_token;
     }
 
     public function normalizeData(array $data): array

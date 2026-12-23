@@ -40,7 +40,29 @@ return [
             'connection' => env('DB_QUEUE_CONNECTION'),
             'table' => env('DB_QUEUE_TABLE', 'jobs'),
             'queue' => env('DB_QUEUE', 'default'),
-            'retry_after' => (int) env('DB_QUEUE_RETRY_AFTER', 90),
+            'retry_after' => (int) env('DB_QUEUE_RETRY_AFTER', 21900),
+            'after_commit' => false,
+        ],
+
+        // These use the same database jobs table during the VPS recovery, but
+        // have a retry window suitable for short, customer-facing work. Keeping
+        // them separate also makes it possible to move only these queues to
+        // Redis later without abandoning the existing database backlog.
+        'database-payments' => [
+            'driver' => 'database',
+            'connection' => env('DB_QUEUE_CONNECTION'),
+            'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => env('QUEUE_PAYMENTS', 'critical-payments'),
+            'retry_after' => (int) env('DB_QUEUE_PAYMENTS_RETRY_AFTER', 300),
+            'after_commit' => false,
+        ],
+
+        'database-communications' => [
+            'driver' => 'database',
+            'connection' => env('DB_QUEUE_CONNECTION'),
+            'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => env('QUEUE_COMMUNICATIONS', 'communications'),
+            'retry_after' => (int) env('DB_QUEUE_COMMUNICATIONS_RETRY_AFTER', 300),
             'after_commit' => false,
         ],
 
@@ -68,9 +90,9 @@ return [
             'driver' => 'redis',
             'connection' => env('REDIS_QUEUE_CONNECTION', 'default'),
             'queue' => env('REDIS_QUEUE', 'default'),
-            'retry_after' => (int) env('REDIS_QUEUE_RETRY_AFTER', 90),
-            'block_for' => null,
-            'after_commit' => false,
+            'retry_after' => (int) env('REDIS_QUEUE_RETRY_AFTER', 21900),
+            'block_for' => 5,
+            'after_commit' => true,
         ],
 
         'deferred' => [
@@ -124,6 +146,41 @@ return [
         'driver' => env('QUEUE_FAILED_DRIVER', 'database-uuids'),
         'database' => env('DB_CONNECTION', 'sqlite'),
         'table' => 'failed_jobs',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Worker operation mode
+    |--------------------------------------------------------------------------
+    |
+    | Shared hosts can use scheduler-launched, stop-when-empty workers. A VPS
+    | should use persistent systemd/Supervisor workers instead and disable the
+    | scheduler fallback so it does not spawn duplicate workers every minute.
+    |
+    */
+    'managed_workers' => [
+        'scheduled_fallback_enabled' => (bool) env('QUEUE_SCHEDULED_FALLBACK_ENABLED', false),
+        'scheduled_restart_enabled' => (bool) env('QUEUE_SCHEDULED_RESTART_ENABLED', false),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Workload routing
+    |--------------------------------------------------------------------------
+    |
+    | Keep this explicit: customer payments and transactional communications
+    | must never wait behind imports, CDN proxies, or the legacy default queue.
+    | The individual connection values allow a staged database-to-Redis move.
+    |
+    */
+    'priorities' => [
+        'payments' => env('QUEUE_PAYMENTS', 'critical-payments'),
+        'communications' => env('QUEUE_COMMUNICATIONS', 'communications'),
+        'campaigns' => env('QUEUE_CAMPAIGNS', 'campaigns'),
+        'connections' => [
+            'payments' => env('QUEUE_PAYMENTS_CONNECTION', env('QUEUE_CONNECTION', 'database')),
+            'communications' => env('QUEUE_COMMUNICATIONS_CONNECTION', env('QUEUE_CONNECTION', 'database')),
+        ],
     ],
 
 ];

@@ -9,6 +9,18 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 
 class SendWelcomeCommunication implements ShouldQueue
 {
+    public int $tries = 3;
+
+    public function viaConnection(): string
+    {
+        return (string) config('queue.priorities.connections.communications', 'database-communications');
+    }
+
+    public function viaQueue(): string
+    {
+        return (string) config('queue.priorities.communications', 'communications');
+    }
+
     public function handle(UserRegistered $event): void
     {
         $user = $event->user;

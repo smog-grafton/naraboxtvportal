@@ -13,7 +13,7 @@ return [
     |
     */
 
-    'default' => env('FILESYSTEM_DISK', 'local'),
+    'default' => env('FILESYSTEM_DISK', 'public'),
 
     /*
     |--------------------------------------------------------------------------
@@ -38,7 +38,41 @@ return [
             'report' => false,
         ],
 
+        // This is an object-storage alias, configured at boot from the
+        // selected logical Contabo/R2/managed target. The fail-closed S3
+        // shape below ensures an unavailable target never silently writes to
+        // storage/app/public.
         'public' => [
+            'driver' => 's3',
+            'key' => null,
+            'secret' => null,
+            'region' => 'auto',
+            'bucket' => null,
+            'endpoint' => null,
+            'visibility' => 'public',
+            'throw' => false,
+            'report' => false,
+        ],
+
+        // Private uploads (verification evidence, payout receipts, payment
+        // proofs) use the same dynamic target registry but are never placed
+        // in Laravel's local private disk.
+        'private' => [
+            'driver' => 's3',
+            'key' => null,
+            'secret' => null,
+            'region' => 'auto',
+            'bucket' => null,
+            'endpoint' => null,
+            'visibility' => 'private',
+            'throw' => false,
+            'report' => false,
+        ],
+
+        // Read-only compatibility path for assets that existed before the
+        // object-storage cutover. New application uploads must use public or
+        // private; Storage Migration reads this disk until cleanup is safe.
+        'legacy_public' => [
             'driver' => 'local',
             'root' => storage_path('app/public'),
             'url' => env('APP_URL').'/storage',
@@ -138,6 +172,8 @@ return [
     */
 
     'links' => [
+        // Retained temporarily for legacy reads only. New app uploads use an
+        // object-storage disk and therefore do not write beneath this link.
         public_path('storage') => storage_path('app/public'),
     ],
 

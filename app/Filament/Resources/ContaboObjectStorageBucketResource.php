@@ -20,10 +20,15 @@ class ContaboObjectStorageBucketResource extends Resource
     protected static ?string $model = ContaboObjectStorageBucket::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-cloud';
+
     protected static ?string $navigationGroup = 'System';
+
     protected static ?string $navigationLabel = 'Contabo Storage';
+
     protected static ?string $modelLabel = 'Contabo Storage Bucket';
+
     protected static ?string $pluralModelLabel = 'Contabo Storage Buckets';
+
     protected static ?int $navigationSort = 80;
 
     public static function form(Form $form): Form
@@ -165,16 +170,16 @@ class ContaboObjectStorageBucketResource extends Resource
                         Notification::make()
                             ->success()
                             ->title('Contabo API synced')
-                            ->body('Synced ' . $synced . ' object storage record(s).')
+                            ->body('Synced '.$synced.' object storage record(s).')
                             ->send();
                     }),
-                Tables\Actions\Action::make('cleanup_local_video_uploads')
-                    ->label('Clean Local Video Temps')
+                Tables\Actions\Action::make('cleanup_object_upload_temps')
+                    ->label('Clean Object Upload Temps')
                     ->icon('heroicon-o-trash')
                     ->color('danger')
                     ->requiresConfirmation()
-                    ->modalHeading('Delete unused local video uploads?')
-                    ->modalDescription('This deletes stale Livewire upload temps and unused files under storage/app/public/videos that are older than 30 minutes.')
+                    ->modalHeading('Delete stale object upload temps?')
+                    ->modalDescription('This deletes only unreferenced Livewire temporary objects older than 30 minutes. It does not inspect or delete video objects.')
                     ->action(function (): void {
                         $referenced = VideoSource::query()
                             ->whereNotNull('file_path')
@@ -212,14 +217,12 @@ class ContaboObjectStorageBucketResource extends Resource
                             }
                         };
 
-                        $deleteOlderThan('public', 'videos', fn (string $path): bool => isset($referenced[$path]));
-                        $deleteOlderThan('local', 'livewire-tmp');
                         $deleteOlderThan('public', 'livewire-tmp');
 
                         Notification::make()
                             ->success()
-                            ->title('Local cleanup finished')
-                            ->body('Deleted ' . $deleted . ' unused local video file(s).')
+                            ->title('Object upload cleanup finished')
+                            ->body('Deleted '.$deleted.' stale object upload temp(s).')
                             ->send();
                     }),
             ])
@@ -242,7 +245,7 @@ class ContaboObjectStorageBucketResource extends Resource
                             Notification::make()
                                 ->success()
                                 ->title('S3 connection works')
-                                ->body('Found ' . count($objects) . ' object(s) in the configured prefix.')
+                                ->body('Found '.count($objects).' object(s) in the configured prefix.')
                                 ->send();
                         } catch (\Throwable $exception) {
                             Notification::make()

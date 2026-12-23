@@ -123,4 +123,36 @@ class SimilarTitlesServiceTest extends TestCase
         $this->assertCount(5, $results);
         $this->assertSame($results->pluck('id')->unique()->count(), $results->count());
     }
+
+    public function test_shared_vj_never_beats_a_genuinely_related_genre_match(): void
+    {
+        $action = Genre::factory()->create();
+        $drama = Genre::factory()->create();
+        $vj = VJ::factory()->create();
+
+        $source = Movie::factory()->create(['vj_id' => $vj->id]);
+        $source->genres()->attach($action->id);
+
+        $related = Movie::factory()->create(['views_count' => 1]);
+        $related->genres()->attach($action->id);
+
+        $sameVjButUnrelated = Movie::factory()->create(['vj_id' => $vj->id, 'views_count' => 999999]);
+        $sameVjButUnrelated->genres()->attach($drama->id);
+
+        $results = app(SimilarTitlesService::class)->forMovie($source->fresh(), 1);
+
+        $this->assertSame($related->id, $results->first()->id);
+        $this->assertNotSame($sameVjButUnrelated->id, $results->first()->id);
+    }
+
+    public function test_shared_metadata_tags_improve_ranking_when_genres_are_missing(): void
+    {
+        $source = Movie::factory()->create(['tags' => ['heist', 'revenge']]);
+        $tagMatch = Movie::factory()->create(['tags' => ['heist'], 'views_count' => 1]);
+        Movie::factory()->create(['tags' => ['romance'], 'views_count' => 1]);
+
+        $results = app(SimilarTitlesService::class)->forMovie($source->fresh(), 2);
+
+        $this->assertSame($tagMatch->id, $results->first()->id);
+    }
 }

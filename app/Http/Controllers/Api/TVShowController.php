@@ -7,9 +7,11 @@ use App\Models\Episode;
 use App\Models\Movie;
 use App\Models\TVShow;
 use App\Models\VideoSource;
+use App\Services\Media\PlaybackUrlResolver;
 use App\Services\MediaSourceSelectionService;
 use App\Services\SimilarTitlesService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -38,7 +40,13 @@ class TVShowController extends Controller
             $query = TVShow::query()
                 ->where('is_active', true)
                 ->publiclyVisible()
-                ->with('genres', 'vj', 'mediaLibrary', 'category');
+                ->visibleOnCurrentPlatform()
+                ->with('genres', 'vj', 'mediaLibrary', 'category', 'originCountry', 'productionCompanies', 'catalogCollections');
+
+            $year = $request->query('year');
+            if (is_string($year) && preg_match('/^(19|20)\d{2}$/', $year)) {
+                $query->where('release_date', '>=', $year.'-01-01')->where('release_date', '<', ((int) $year + 1).'-01-01');
+            }
 
             // Category filter - support both ID and slug/name
             if ($request->has('category_id')) {
@@ -79,7 +87,7 @@ class TVShowController extends Controller
                 });
             }
 
-            // Filter by VJ presence (English = no VJ, Translated = has VJ)
+            // VJ presence is a translation filter only. It does not imply a language.
             if ($request->has('has_vj')) {
                 $hasVj = $request->get('has_vj');
                 if ($hasVj === 'false' || $hasVj === '0') {
@@ -124,6 +132,15 @@ class TVShowController extends Controller
                 $query->country($request->get('country'));
             }
 
+            if ($request->filled('collection')) {
+                $collection = $request->get('collection');
+                $query->whereHas('catalogCollections', function ($query) use ($collection) {
+                    $query->where('catalog_collections.slug', $collection)
+                        ->orWhere('catalog_collections.id', $collection)
+                        ->orWhere('catalog_collections.name', $collection);
+                });
+            }
+
             // Title search (?q=...)
             if ($request->filled('q')) {
                 $query->where('title', 'like', '%'.$request->get('q').'%');
@@ -135,6 +152,13 @@ class TVShowController extends Controller
 
             if ($sort === 'latest') {
                 $query->orderByRaw("COALESCE(published_at, created_at) {$order}");
+            } elseif ($sort === 'recently_updated') {
+                // This deliberately follows episode availability, not the
+                // parent show's publication date. A new episode therefore
+                // belongs in Recently Updated Series without making an old
+                // series appear in Series to Start.
+                // A season filled in later counts from when its sources arrived.
+                $query->orderByDesc(app(\App\Services\Catalog\ShowFreshness::class)->latestAvailableSubquery());
             } elseif ($sort === 'trending') {
                 // Trending based on total views (views_count + manual_views)
                 $query->orderByRaw('(views_count + manual_views) DESC');
@@ -150,6 +174,7 @@ class TVShowController extends Controller
             $query->orderBy('created_at', 'desc');
 
             $tvShows = $query->paginate($request->get('per_page', 20));
+            app(\App\Services\Catalog\ShowFreshness::class)->prime($tvShows->pluck('id'));
             $data = $tvShows->map(fn ($tv) => $this->formatTVShowSummary($tv))->values();
 
             // Some VJ-linked series predate the tv_shows table and still live in the
@@ -161,7 +186,8 @@ class TVShowController extends Controller
                 $legacyQuery = Movie::where('is_active', true)
                     ->where('media_type', 'SERIES')
                     ->publiclyVisible()
-                    ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources']);
+                    ->visibleOnCurrentPlatform()
+                    ->with(['genres', 'vj', 'mediaLibrary', 'category', 'videoSources', 'originCountry', 'productionCompanies', 'catalogCollections']);
 
                 if ($request->has('vj_id')) {
                     $legacyQuery->where('vj_id', $request->vj_id);
@@ -210,8 +236,9 @@ class TVShowController extends Controller
     public function show(string $id)
     {
         // Support both slug and ID (backward compatibility)
-        $tvShow = TVShow::with('genres', 'vj.genres', 'mediaLibrary', 'category', 'actors', 'seasons.episodes.videoSources')
+        $tvShow = TVShow::with('genres', 'vj.genres', 'mediaLibrary', 'category', 'actors', 'seasons.episodes.videoSources', 'originCountry', 'productionCompanies', 'catalogCollections')
             ->where('is_active', true)
+            ->visibleOnCurrentPlatform()
             ->where(function ($query) use ($id) {
                 $query->where('id', $id)
                     ->orWhere('slug', $id);
@@ -232,6 +259,7 @@ class TVShowController extends Controller
     public function similar(Request $request, $id, SimilarTitlesService $similarTitlesService)
     {
         $tvShow = TVShow::where('is_active', true)
+            ->visibleOnCurrentPlatform()
             ->where(function ($query) use ($id) {
                 $query->where('id', $id)
                     ->orWhere('slug', $id);
@@ -263,11 +291,8 @@ class TVShowController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
 
         $status = $tvShow->content_status ?? 'published';
@@ -308,7 +333,11 @@ class TVShowController extends Controller
             'status' => $status,
             'is_playable' => ! $isRestricted,
             'is_downloadable' => ! $isRestricted && (bool) ($tvShow->download_enabled ?? false),
+            // "New Season 2" / "3 New Episodes" for returning viewers.
+            'freshness' => app(\App\Services\Catalog\ShowFreshness::class)->for((int) $tvShow->id),
         ];
+
+        $payload = array_merge($payload, $this->catalogMetadata($tvShow));
 
         if ($isRestricted) {
             $payload['compliance_notice'] = $this->complianceNoticePayload();
@@ -323,11 +352,8 @@ class TVShowController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
 
         $status = $tvShow->content_status ?? 'published';
@@ -349,7 +375,7 @@ class TVShowController extends Controller
             'backdrop' => $getImageUrl($tvShow->backdrop),
             'rating' => (float) $tvShow->rating,
             'releaseDate' => $releaseDate,
-            'category' => $tvShow->category->name,
+            'category' => $tvShow->category?->name,
             'mediaType' => 'SERIES',
             'media_type' => 'TV_SHOW',
             'vj' => $tvShow->vj ? $tvShow->vj->name : null,
@@ -366,13 +392,17 @@ class TVShowController extends Controller
             'status' => $status,
             'is_playable' => ! $isRestricted,
             'is_downloadable' => ! $isRestricted && (bool) ($tvShow->download_enabled ?? false),
+            // "New Season 2" / "3 New Episodes": the detail page opens on the new season.
+            'freshness' => app(\App\Services\Catalog\ShowFreshness::class)->for((int) $tvShow->id),
             'seasons' => $tvShow->seasons->map(function ($season) use ($getImageUrl) {
                 return [
                     'id' => $season->id,
                     'number' => $season->number,
                     'title' => $season->title,
                     'description' => $season->description,
-                    'episodes' => $season->episodes->map(function ($episode) use ($getImageUrl) {
+                    'episodes' => $season->episodes->where('is_active', true)->values()->map(function ($episode) use ($getImageUrl) {
+                        $episodeVideoUrl = app(PlaybackUrlResolver::class)->resolve($this->resolvePlayableVideoUrl($episode));
+
                         return [
                             'id' => $episode->id,
                             'number' => $episode->number,
@@ -380,7 +410,11 @@ class TVShowController extends Controller
                             'thumbnail' => $getImageUrl($episode->thumbnail),
                             'duration' => $episode->duration,
                             'description' => $episode->description,
-                            'videoUrl' => $this->resolvePlayableVideoUrl($episode),
+                            'videoUrl' => $episodeVideoUrl,
+                            // Imported episodes without a source yet are shown as "coming soon".
+                            'is_available' => ! empty($episodeVideoUrl),
+                            // Watchable for the first time within the last two weeks.
+                            'is_new' => ! empty($episodeVideoUrl) && $this->episodeBecameAvailableRecently($episode),
                         ];
                     }),
                 ];
@@ -397,14 +431,41 @@ class TVShowController extends Controller
                 'directors' => [], // Can be added if directors relationship exists
             ],
             'keywords' => [], // Can be added if keywords exist
-            'trailers' => [], // Can be added if trailers exist
+            'trailers' => $isRestricted
+                ? []
+                : $tvShow->trailers()->where('is_active', true)->get()->map(fn ($trailer) => [
+                    'id' => $trailer->id,
+                    'name' => $trailer->name,
+                    'key' => $trailer->key,
+                    'youtubeUrl' => $trailer->youtube_url,
+                    'embedUrl' => $trailer->embed_url,
+                    'type' => $trailer->type,
+                ])->values(),
+            'trailer_url' => $isRestricted ? null : ($tvShow->trailer_url ?: null),
         ];
+
+        $payload = array_merge($payload, $this->catalogMetadata($tvShow));
 
         if ($isRestricted) {
             $payload['compliance_notice'] = $this->complianceNoticePayload();
         }
 
         return $payload;
+    }
+
+    /** Published (or first given a source) inside the freshness window. */
+    private function episodeBecameAvailableRecently(Episode $episode): bool
+    {
+        $released = $episode->published_at ?? $episode->created_at;
+        if (! $released) {
+            return false;
+        }
+        $sources = $episode->relationLoaded('videoSources') ? $episode->videoSources : null;
+        $firstSource = $sources?->min('created_at');
+        $available = $firstSource && $firstSource->greaterThan($released) ? $firstSource : $released;
+
+        return $available->greaterThanOrEqualTo(now()->subDays(\App\Services\Catalog\ShowFreshness::WINDOW_DAYS))
+            && $available->lessThanOrEqualTo(now());
     }
 
     private function resolvePlayableVideoUrl(Episode $episode): ?string
@@ -469,11 +530,8 @@ class TVShowController extends Controller
             if (empty($path)) {
                 return null;
             }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
 
-            return asset('storage/'.$path);
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
         };
         if ($tvShow->mediaLibrary) {
             return [
@@ -505,5 +563,11 @@ class TVShowController extends Controller
         }
 
         return null;
+    }
+
+    /** @return array<string, mixed> */
+    private function catalogMetadata(Movie|TVShow $content): array
+    {
+        return app(\App\Services\CatalogMetadataPresenter::class)->for($content);
     }
 }

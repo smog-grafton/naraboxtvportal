@@ -2,6 +2,7 @@
 
 namespace App\Filament\Widgets;
 
+use App\Filament\Concerns\AuthorizesWidgetAccess;
 use App\Filament\Resources\PaymentTransactionResource;
 use App\Models\PaymentTransaction;
 use Filament\Widgets\StatsOverviewWidget;
@@ -9,6 +10,8 @@ use Filament\Widgets\StatsOverviewWidget\Stat;
 
 class TransactionStatusWidget extends StatsOverviewWidget
 {
+    use AuthorizesWidgetAccess;
+
     protected static ?int $sort = 4;
 
     protected static ?string $pollingInterval = '60s';

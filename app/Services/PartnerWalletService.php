@@ -4,16 +4,19 @@ namespace App\Services;
 
 use App\Models\CreatorLedgerEntry;
 use App\Models\CreatorWallet;
+use App\Models\Partner;
 use App\Models\PartnerEarning;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class PartnerWalletService
 {
-    public function __construct(private readonly CreatorWalletService $wallets)
-    {
-    }
+    public function __construct(
+        private readonly CreatorWalletService $wallets,
+        private readonly CreatorAuditService $audit
+    ) {}
 
     public function wallet(User $user): CreatorWallet
     {
@@ -67,6 +70,9 @@ class PartnerWalletService
             ->where('status', 'pending')
             ->whereNotNull('available_at')
             ->where('available_at', '<=', now())
+            // Earnings of a partner under review stay pending until an admin
+            // clears the review.
+            ->whereHas('partner', fn ($query) => $query->whereNull('earnings_review_at'))
             ->get();
         $count = 0;
 
@@ -83,6 +89,118 @@ class PartnerWalletService
         }
 
         return $count;
+    }
+
+    /**
+     * Release all pending earnings for one partner immediately, overriding the
+     * normal payout hold. The ledger movement is idempotent per earning.
+     *
+     * @return array{count:int, amount_minor:int}
+     */
+    public function releasePendingForPartner(Partner $partner, User $admin): array
+    {
+        if (! $admin->isAdmin()) {
+            throw ValidationException::withMessages([
+                'earnings' => ['Only an administrator can release pending partner earnings.'],
+            ]);
+        }
+
+        $count = 0;
+        $amountMinor = 0;
+        PartnerEarning::query()
+            ->where('partner_id', $partner->id)
+            ->where('status', 'pending')
+            ->orderBy('id')
+            ->get()
+            ->each(function (PartnerEarning $earning) use ($partner, $admin, &$count, &$amountMinor): void {
+                DB::transaction(function () use ($earning, $partner, $admin, &$count, &$amountMinor): void {
+                    $locked = PartnerEarning::query()->lockForUpdate()->find($earning->id);
+                    if (! $locked || $locked->status !== 'pending') {
+                        return;
+                    }
+
+                    $amount = max(0, (int) $locked->partner_amount_minor);
+                    $metadata = $locked->metadata ?? [];
+                    $metadata['manual_release'] = [
+                        'admin_id' => $admin->id,
+                        'released_at' => now()->toIso8601String(),
+                        'reason' => 'Admin approved immediate partner settlement.',
+                    ];
+                    $locked->update([
+                        'status' => 'available',
+                        'available_at' => now(),
+                        'metadata' => $metadata,
+                    ]);
+                    if ($amount > 0) {
+                        $this->makeAvailable($locked->user, $locked);
+                    }
+                    $this->audit->record(
+                        'partner.pending_earnings_released',
+                        $admin,
+                        $partner->user,
+                        $locked,
+                        ['status' => 'pending'],
+                        ['status' => 'available', 'amount_minor' => $amount, 'manual_release' => true]
+                    );
+                    $count++;
+                    $amountMinor += $amount;
+                });
+            });
+
+        return ['count' => $count, 'amount_minor' => $amountMinor];
+    }
+
+    /**
+     * Take back one commission that has not been paid out, for example one that
+     * came from fake sign-ups. The entry stays in the partner's list as reversed.
+     */
+    public function rejectEarning(PartnerEarning $earning, User $admin, string $reason): PartnerEarning
+    {
+        if (trim($reason) === '') {
+            throw ValidationException::withMessages(['reason' => ['Say why this commission is being taken back.']]);
+        }
+
+        return DB::transaction(function () use ($earning, $admin, $reason): PartnerEarning {
+            $locked = PartnerEarning::query()->lockForUpdate()->findOrFail($earning->id);
+            if (! in_array($locked->status, ['pending', 'available'], true)) {
+                throw ValidationException::withMessages([
+                    'earning' => ['Only a pending or available commission can be taken back.'],
+                ]);
+            }
+
+            $metadata = $locked->metadata ?? [];
+            $amount = max(0, (int) $locked->partner_amount_minor - (int) ($metadata['partner_reversed_minor'] ?? 0));
+            $bucket = $locked->status;
+            if ((int) ($this->balances($locked->user)[$bucket.'_minor'] ?? 0) < $amount) {
+                throw ValidationException::withMessages([
+                    'earning' => ['This commission has already been reserved for a withdrawal. Settle that withdrawal first.'],
+                ]);
+            }
+
+            if ($amount > 0) {
+                $key = 'partner-earning-rejected:'.$locked->id;
+                $this->wallets->post(
+                    $locked->user, -$amount, 'partner_earning_reversal', $bucket, $key.':debit',
+                    PartnerEarning::class, $locked->id, 'Commission not approved after review.'
+                );
+                $this->wallets->post(
+                    $locked->user, $amount, 'partner_earning_reversal', 'reversed', $key.':record',
+                    PartnerEarning::class, $locked->id, 'Recorded commission not approved after review.'
+                );
+            }
+
+            $metadata['partner_reversed_minor'] = (int) $locked->partner_amount_minor;
+            $metadata['review_rejected'] = ['admin_id' => $admin->id, 'at' => now()->toIso8601String()];
+            $locked->update(['status' => 'reversed', 'reversed_at' => now(), 'metadata' => $metadata]);
+            $this->audit->record(
+                'partner.earning_rejected', $admin, $locked->user, $locked,
+                ['status' => $bucket],
+                ['status' => 'reversed', 'amount_minor' => $amount],
+                ['reason' => $reason]
+            );
+
+            return $locked->refresh();
+        });
     }
 
     public function makeAvailable(User $user, PartnerEarning $earning): void
@@ -173,6 +291,57 @@ class PartnerWalletService
         });
     }
 
+    public function adjust(
+        Partner $partner,
+        int $signedAmountMinor,
+        string $reason,
+        ?string $internalNote,
+        User $admin,
+        ?string $category = null,
+        ?string $reference = null
+    ): CreatorLedgerEntry {
+        if ($signedAmountMinor === 0) {
+            throw ValidationException::withMessages(['amount' => ['Enter a positive adjustment amount.']]);
+        }
+
+        return DB::transaction(function () use ($partner, $signedAmountMinor, $reason, $internalNote, $admin, $category, $reference): CreatorLedgerEntry {
+            $wallet = CreatorWallet::query()->where('user_id', $partner->user_id)->lockForUpdate()->first()
+                ?: $this->wallet($partner->user);
+            $before = (int) $this->partnerEntries($wallet)->where('bucket', 'available')->sum('amount_minor');
+            if ($signedAmountMinor < 0 && $before < abs($signedAmountMinor)) {
+                throw ValidationException::withMessages([
+                    'amount' => ['A debit cannot exceed the available partner balance.'],
+                ]);
+            }
+
+            $entry = $this->wallets->post(
+                $partner->user,
+                $signedAmountMinor,
+                $signedAmountMinor > 0 ? 'manual_adjustment_credit' : 'manual_adjustment_debit',
+                'available',
+                'partner-adjustment:'.($reference ?: Str::uuid()),
+                'partner_adjustment',
+                $reference ?: (string) Str::uuid(),
+                $reason,
+                array_filter(['category' => $category, 'internal_note' => $internalNote]),
+                $admin
+            );
+            $after = $before + $signedAmountMinor;
+
+            $this->audit->record(
+                $signedAmountMinor > 0 ? 'partner.manual_credit' : 'partner.manual_debit',
+                $admin,
+                $partner->user,
+                $entry,
+                ['available_balance_minor' => $before],
+                ['available_balance_minor' => $after, 'amount_minor' => $signedAmountMinor],
+                ['reason' => $reason, 'internal_note' => $internalNote]
+            );
+
+            return $entry;
+        });
+    }
+
     public function reserve(User $user, int $amountMinor, string $reference): void
     {
         DB::transaction(function () use ($user, $amountMinor, $reference): void {
@@ -204,7 +373,12 @@ class PartnerWalletService
 
     public function completeReservation(User $user, int $amountMinor, string $reference): void
     {
-        DB::transaction(function () use ($user, $amountMinor, $reference): void {
+        $this->completeReservationWithFee($user, $amountMinor, 0, $reference);
+    }
+
+    public function completeReservationWithFee(User $user, int $amountMinor, int $feeMinor, string $reference): void
+    {
+        DB::transaction(function () use ($user, $amountMinor, $feeMinor, $reference): void {
             $this->wallets->post(
                 $user, -$amountMinor, 'partner_withdrawal_completion', 'reserved',
                 'partner-withdrawal:'.$reference.':reserved-debit', 'partner_withdrawal', $reference
@@ -213,6 +387,19 @@ class PartnerWalletService
                 $user, $amountMinor, 'partner_withdrawal_completion', 'paid',
                 'partner-withdrawal:'.$reference.':paid-credit', 'partner_withdrawal', $reference
             );
+            if ($feeMinor > 0) {
+                $this->wallets->post(
+                    $user,
+                    -$feeMinor,
+                    'withdrawal_fee',
+                    'paid',
+                    'partner-withdrawal:'.$reference.':fee',
+                    'partner_withdrawal',
+                    $reference,
+                    'Partner withdrawal processing fee retained by NaraBox.',
+                    ['fee_amount_minor' => $feeMinor]
+                );
+            }
         });
     }
 

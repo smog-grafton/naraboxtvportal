@@ -54,7 +54,9 @@ return [
 
     'url' => env('APP_URL', 'http://localhost'),
 
-    'frontend_url' => env('FRONTEND_URL', 'https://naraboxtv.com'),
+    // Public browser frontend used for redirects and generated frontend links.
+    // No fallback is intentional: FrontendUrlService validates this at use time.
+    'frontend_url' => env('FRONTEND_URL'),
 
     // Partner agreements are selected as Uganda calendar dates in Filament.
     // Keep this separate from the app's storage/runtime timezone so existing

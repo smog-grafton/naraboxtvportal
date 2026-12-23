@@ -8,12 +8,15 @@ use Filament\Panel;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\HasApiTokens;
 
 class User extends Authenticatable implements FilamentUser
 {
     /** @use HasFactory<\Database\Factories\UserFactory> */
     use HasApiTokens, HasFactory, Notifiable;
+
+    private static ?bool $adminPermissionTablesAvailable = null;
 
     /**
      * The attributes that are mass assignable.
@@ -24,6 +27,7 @@ class User extends Authenticatable implements FilamentUser
         'name',
         'email',
         'password',
+        'password_set_at',
         'phone',
         'avatar',
         'plan',
@@ -68,6 +72,7 @@ class User extends Authenticatable implements FilamentUser
     {
         return [
             'email_verified_at' => 'datetime',
+            'password_set_at' => 'datetime',
             'password' => 'hashed',
             'renewal_date' => 'date',
             'marketing_emails_enabled' => 'boolean',
@@ -101,6 +106,11 @@ class User extends Authenticatable implements FilamentUser
     public function userSubscriptions()
     {
         return $this->hasMany(UserSubscription::class);
+    }
+
+    public function subscriptionGrants()
+    {
+        return $this->hasMany(SubscriptionGrant::class);
     }
 
     public function userRentals()
@@ -161,6 +171,26 @@ class User extends Authenticatable implements FilamentUser
     public function creatorWallet()
     {
         return $this->hasOne(CreatorWallet::class);
+    }
+
+    public function creatorSubscriptions()
+    {
+        return $this->hasMany(CreatorSubscription::class);
+    }
+
+    public function creatorAssistanceRequests()
+    {
+        return $this->hasMany(CreatorAssistanceRequest::class);
+    }
+
+    public function creatorPolicyViolations()
+    {
+        return $this->hasMany(CreatorPolicyViolation::class);
+    }
+
+    public function creatorCommissionOverrides()
+    {
+        return $this->hasMany(CreatorCommissionOverride::class);
     }
 
     public function partnerProfile()
@@ -228,6 +258,46 @@ class User extends Authenticatable implements FilamentUser
         return $this->role && $this->role->name === 'admin';
     }
 
+    public function hasPermission(string $permission): bool
+    {
+        // This unconditional override is deliberate: a damaged or incomplete
+        // permission seed must never lock the existing administrator out.
+        if ($this->isAdmin()) {
+            return true;
+        }
+
+        // Keep customer and creator authentication operational during a rolling
+        // deployment where application code may briefly precede the migration.
+        if (! static::adminPermissionTablesAvailable()) {
+            return false;
+        }
+
+        if (! $this->role) {
+            return false;
+        }
+
+        if (! $this->role->relationLoaded('permissions')) {
+            $this->role->load('permissions');
+        }
+
+        return $this->role->permissions->contains('name', $permission);
+    }
+
+    public function hasAnyPermission(array $permissions): bool
+    {
+        if ($this->isAdmin()) {
+            return true;
+        }
+
+        return collect($permissions)->contains(fn (string $permission): bool => $this->hasPermission($permission));
+    }
+
+    private static function adminPermissionTablesAvailable(): bool
+    {
+        return static::$adminPermissionTablesAvailable ??= Schema::hasTable('permissions')
+            && Schema::hasTable('permission_role');
+    }
+
     public function isPartner(): bool
     {
         return (bool) $this->partnerProfile()->where('status', 'active')->exists();
@@ -235,7 +305,8 @@ class User extends Authenticatable implements FilamentUser
 
     public function canAccessPanel(Panel $panel): bool
     {
-        return $panel->getId() === 'admin' && $this->isAdmin();
+        return $panel->getId() === 'admin'
+            && ($this->isAdmin() || $this->hasPermission(\App\Support\AdminPermissionRegistry::ACCESS_ADMIN));
     }
 
     public function isVJ(): bool

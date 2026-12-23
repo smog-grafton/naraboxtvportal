@@ -4,7 +4,6 @@ namespace App\Jobs;
 
 use App\Models\CommunicationCampaign;
 use App\Models\CommunicationLog;
-use App\Models\CommunicationRecipient;
 use App\Services\CampaignService;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -17,7 +16,8 @@ class SendCampaignJob implements ShouldQueue
 
     public function __construct(public int $campaignId)
     {
-        $this->onQueue('communications');
+        $this->onConnection((string) config('queue.priorities.connections.communications', 'database-communications'));
+        $this->onQueue((string) config('queue.priorities.campaigns', 'campaigns'));
     }
 
     public function handle(CampaignService $campaignService): void

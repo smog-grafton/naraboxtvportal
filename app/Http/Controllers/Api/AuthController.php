@@ -15,6 +15,7 @@ use App\Models\WebBridgeToken;
 use App\Services\AccountSecurityService;
 use App\Services\AuthSessionService;
 use App\Services\EmailService;
+use App\Services\FrontendUrlService;
 use App\Services\IoTeCService;
 use App\Services\PartnerApplicationService;
 use App\Services\PartnerAttributionService;
@@ -44,6 +45,7 @@ class AuthController extends Controller
         private readonly AuthSessionService $authSessions,
         private readonly RegistrationSecurityService $registrationSecurity,
         private readonly AccountSecurityService $accountSecurity,
+        private readonly FrontendUrlService $frontendUrls,
     ) {}
 
     protected function normalizeBridgeNextPath(?string $candidate): string
@@ -90,6 +92,7 @@ class AuthController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'phone' => $user->phone,
+                'auth_methods' => $this->authMethods($user),
                 'avatar' => $user->avatar,
                 'plan' => $user->plan,
                 'planStatus' => $user->plan_status,
@@ -123,6 +126,20 @@ class AuthController extends Controller
         ])));
     }
 
+    /** Sign-in methods currently linked to this account. */
+    protected function authMethods(User $user): array
+    {
+        $methods = [];
+        if ($user->email && ! str_ends_with(strtolower($user->email), '@phone-auth.local')) $methods[] = 'email';
+        if ($user->phone) $methods[] = 'phone';
+        foreach ($user->socialAccounts()->orderBy('provider')->pluck('provider')->unique() as $provider) {
+            if (in_array($provider, ['google', 'apple'], true)) $methods[] = $provider;
+        }
+        if ($user->password_set_at) $methods[] = 'password';
+
+        return array_values(array_unique($methods));
+    }
+
     /**
      * When true, registration queues email verification and phone auth uses SMS OTP.
      * When false (MVP default), users get a token immediately without codes.
@@ -148,6 +165,7 @@ class AuthController extends Controller
             'partner_referral_code' => 'nullable|string|max:64',
             'partner_campaign' => 'nullable|string|max:128',
             'discovery_source' => 'nullable|string|max:64',
+            'partner_click_id' => 'nullable|uuid',
             'partner_interest' => 'sometimes|boolean',
         ]);
 
@@ -206,9 +224,20 @@ class AuthController extends Controller
 
         if ($emailIn !== '') {
             $emailNorm = strtolower($emailIn);
-            if (User::whereRaw('LOWER(TRIM(email)) = ?', [$emailNorm])->exists()) {
+            $existing = User::whereRaw('LOWER(TRIM(email)) = ?', [$emailNorm])->first();
+            if ($existing) {
+                // Point people at the way back in rather than a dead end. A
+                // password is never attached here: only the reset email proves
+                // ownership of an account that was started with Google/Apple.
+                $social = $existing->socialAccounts()->whereIn('provider', ['google', 'apple'])->orderBy('id')->value('provider');
+                $label = $social === 'apple' ? 'Apple' : ($social ? 'Google' : null);
+
                 return response()->json([
-                    'error' => 'Email already registered',
+                    'error' => $label && ! $existing->password_set_at
+                        ? "You already have a NaraBox account with this email. Continue with {$label}, or use “Forgot password?” to add a password to it."
+                        : 'You already have a NaraBox account with this email. Sign in instead, or reset your password.',
+                    'code' => 'ACCOUNT_EXISTS',
+                    'alternative_providers' => $social ? [$social] : [],
                 ], 422);
             }
         }
@@ -253,6 +282,7 @@ class AuthController extends Controller
             'name' => $request->name,
             'email' => $emailToStore,
             'password' => Hash::make($request->password),
+            'password_set_at' => now(),
             'phone' => $phoneNorm ?? ($phoneRaw !== '' ? $phoneRaw : null),
             'role_id' => $customerRole->id,
             'plan' => 'FREE',
@@ -401,13 +431,14 @@ class AuthController extends Controller
     public function login(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'email' => 'nullable|email',
+            'identifier' => 'nullable|string|max:255',
+            'email' => 'nullable|string|max:255',
             'phone' => 'nullable|string|max:255',
             'password' => 'required|string',
         ]);
 
         $validator->after(function ($v) use ($request) {
-            $email = trim((string) $request->input('email', ''));
+            $email = trim((string) $request->input('identifier', $request->input('email', '')));
             $phone = trim((string) $request->input('phone', ''));
             if ($email === '' && $phone === '') {
                 $v->errors()->add('email', 'Email or phone is required.');
@@ -422,24 +453,61 @@ class AuthController extends Controller
         }
 
         $user = null;
-        $email = trim((string) $request->input('email', ''));
+        $identifier = trim((string) $request->input('identifier', $request->input('email', '')));
         $phoneRaw = trim((string) $request->input('phone', ''));
 
-        if ($email !== '') {
-            $emailNorm = strtolower($email);
+        if ($identifier !== '' && filter_var($identifier, FILTER_VALIDATE_EMAIL)) {
+            $emailNorm = strtolower($identifier);
             $user = User::whereRaw('LOWER(TRIM(email)) = ?', [$emailNorm])->first();
-        } elseif ($phoneRaw !== '') {
-            $normalized = IoTeCService::normalizePhone($phoneRaw);
-            $user = User::where('phone', $normalized)->first();
-            if (! $user) {
-                $user = User::where('phone', $phoneRaw)->first();
-            }
+        } elseif ($identifier !== '' || $phoneRaw !== '') {
+            $user = $this->findUserByPhone($identifier !== '' ? $identifier : $phoneRaw);
         }
 
-        if (! $user || ! Hash::check($request->password, $user->password)) {
+        // This deliberate guidance is rate-limited at the route. It avoids
+        // sending new customers through a dead-end “invalid credentials”
+        // message, while still never returning profile details.
+        if (! $user) {
             return response()->json([
-                'error' => 'Invalid credentials',
+                'message' => 'No NaraBox account matches that email address or phone number. Create an account to get started.',
+                'code' => 'ACCOUNT_NOT_FOUND',
+            ], 404);
+        }
+
+        if (! Hash::check($request->password, $user->password)) {
+            // Google/Apple and a password are equal ways into one account: a
+            // wrong password is only ever "wrong password". We never tell
+            // the viewer their account is locked to a social button; we offer
+            // the linked button as an alternative, and a reset link adds (or
+            // replaces) a password for accounts that were started with Google.
+            $providers = $user->socialAccounts()
+                ->whereIn('provider', ['google', 'apple'])
+                ->orderBy('id')
+                ->pluck('provider')
+                ->unique()
+                ->values()
+                ->all();
+            $hasPassword = (bool) $user->password_set_at;
+            $label = in_array('google', $providers, true) ? 'Google' : (in_array('apple', $providers, true) ? 'Apple' : null);
+
+            $message = match (true) {
+                $label !== null && ! $hasPassword => "That password doesn't match. You can continue with {$label}, or use “Forgot password?” to set a password for this account.",
+                $label !== null => "That password is not correct. Try again, continue with {$label}, or reset your password.",
+                default => 'That password is not correct. Try again or reset your password.',
+            };
+
+            return response()->json([
+                'message' => $message,
+                'code' => 'INVALID_PASSWORD',
+                'alternative_providers' => $providers,
+                'password_set' => $hasPassword,
             ], 401);
+        }
+
+        // A successful password login is authoritative even if the account was
+        // first created through Google or Apple. This also records legacy users
+        // who previously set a password before this flag existed.
+        if (! $user->password_set_at) {
+            $user->forceFill(['password_set_at' => now()])->save();
         }
 
         if ($response = $this->registrationSecurity->login($request, $user, array_filter([
@@ -452,6 +520,11 @@ class AuthController extends Controller
 
         // Allow login even if email is not verified, but mark it
         // Frontend will handle showing verification prompt
+
+        // Existing accounts may have visited a partner link before signing in.
+        // The attribution service is immutable: it returns an existing owner
+        // and only uses a unique, unexpired recovery candidate otherwise.
+        app(PartnerAttributionService::class)->attributeFromRequest($user, $request, 'login_recovery');
 
         // Generate token
         $token = $this->authSessions->issue($user, 'app');
@@ -468,6 +541,29 @@ class AuthController extends Controller
         ]);
     }
 
+    /** Match common Ugandan MSISDN spellings against existing stored forms. */
+    protected function findUserByPhone(string $input): ?User
+    {
+        $digits = preg_replace('/\\D+/', '', $input) ?? '';
+        if ($digits === '') return null;
+
+        if (str_starts_with($digits, '256')) $national = substr($digits, 3);
+        elseif (str_starts_with($digits, '0')) $national = substr($digits, 1);
+        else $national = $digits;
+
+        $canonical = '256'.$national;
+        $forms = array_values(array_unique(array_filter([
+            $input, $digits, $canonical, '+'.$canonical, '0'.$national, $national,
+        ])));
+
+        $compact = array_values(array_unique(array_filter([$canonical, '0'.$national, $national])));
+
+        return User::query()->where(function ($query) use ($forms, $compact) {
+            $query->whereIn('phone', $forms)
+                ->orWhereRaw("TRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '')) IN (".implode(',', array_fill(0, count($compact), '?')).')', $compact);
+        })->first();
+    }
+
     /**
      * Get current authenticated user
      */
@@ -481,36 +577,10 @@ class AuthController extends Controller
             ], 401);
         }
 
-        // Check for expired subscriptions and update them
-        \App\Models\UserSubscription::where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->where('expires_at', '<=', now())
-            ->update(['status' => 'EXPIRED']);
-
-        // Get active subscription
-        $activeSubscription = \App\Models\UserSubscription::where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->where('expires_at', '>', now())
-            ->with('subscriptionPlan')
-            ->latest()
-            ->first();
-
-        $hasSubscriptionLedger = \App\Models\UserSubscription::where('user_id', $user->id)->exists()
-            || \App\Models\Subscription::where('user_id', $user->id)->exists();
-        $manualPlanIsActive = ! $hasSubscriptionLedger
-            && strtoupper((string) $user->plan_status) === 'ACTIVE'
-            && strtoupper((string) $user->plan) !== 'FREE'
-            && (! $user->renewal_date || $user->renewal_date->isFuture());
-
-        // Update user's plan_status if no active subscription but user table says ACTIVE
-        if (! $activeSubscription && ! $manualPlanIsActive && $user->plan_status === 'ACTIVE') {
-            $user->update([
-                'plan_status' => 'NONE',
-                'plan' => 'FREE',
-                'renewal_date' => null,
-            ]);
-            $user->refresh();
-        }
+        // Ordinary account reads never mutate entitlement state. The ledger
+        // resolver is shared with playback and is the only authority here.
+        $entitlement = app(\App\Services\SubscriptionEntitlementService::class)->resolve($user);
+        $activeSubscription = $entitlement['subscription'];
 
         // Check for pending subscription payment
         $pendingSubscription = \App\Models\PaymentTransaction::where('user_id', $user->id)
@@ -521,37 +591,9 @@ class AuthController extends Controller
             ->first();
 
         // Determine plan display name and status
-        $planDisplayName = $user->plan; // Default to ENUM value
-        $planStatus = 'NONE'; // Default to NONE if no active subscription
-        $renewalDate = null;
-
-        if ($pendingSubscription) {
-            $planDisplayName = $pendingSubscription->subscriptionPlan->name ?? $user->plan;
-            $planStatus = 'PENDING';
-        } elseif ($activeSubscription) {
-            $planDisplayName = $activeSubscription->subscriptionPlan->name ?? $user->plan;
-            $planStatus = 'ACTIVE';
-            $renewalDate = $activeSubscription->expires_at->format('Y-m-d');
-        } elseif ($manualPlanIsActive) {
-            $planDisplayName = $user->plan;
-            $planStatus = 'ACTIVE';
-            $renewalDate = $user->renewal_date?->format('Y-m-d');
-        } else {
-            // No active subscription - check if user has expired subscriptions
-            $expiredSubscription = UserSubscription::where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('expires_at', '<=', now())
-                ->latest()
-                ->first();
-
-            if ($expiredSubscription) {
-                // Update expired subscription status
-                $expiredSubscription->update(['status' => 'EXPIRED']);
-                $planStatus = 'EXPIRED';
-            } else {
-                $planStatus = 'NONE';
-            }
-        }
+        $planDisplayName = $entitlement['plan_name'];
+        $planStatus = $entitlement['effective_status'];
+        $renewalDate = $entitlement['expires_at'] ? now()->parse($entitlement['expires_at'])->format('Y-m-d') : null;
 
         return response()->json([
             'data' => [
@@ -559,6 +601,7 @@ class AuthController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'phone' => $user->phone,
+                'auth_methods' => $this->authMethods($user),
                 'avatar' => $user->avatar,
                 'plan' => $planDisplayName,
                 'planStatus' => $planStatus,
@@ -569,6 +612,7 @@ class AuthController extends Controller
                     'status' => 'PENDING',
                     'transaction_ref' => $pendingSubscription->transaction_ref,
                 ] : null,
+                'entitlement' => collect($entitlement)->except('subscription')->all(),
                 'role' => $user->role ? $user->role->name : 'customer',
                 'is_creator' => $user->isCreator(),
                 'has_creator_workspace' => $user->hasCreatorWorkspace(),
@@ -583,7 +627,8 @@ class AuthController extends Controller
                 ] : null,
                 'creator_application' => $this->formatCreatorApplication($user),
             ],
-        ]);
+        ])->header('Cache-Control', 'private, no-store')
+            ->header('Vary', 'Authorization, X-NaraBox-Platform');
     }
 
     /**
@@ -681,7 +726,22 @@ class AuthController extends Controller
             ], 422);
         }
 
-        $user->update($request->only(['name', 'email', 'phone']));
+        $profile = $request->only(['name', 'email', 'phone']);
+        if (array_key_exists('phone', $profile) && trim((string) $profile['phone']) !== '') {
+            $normalizedPhone = IoTeCService::normalizePhone((string) $profile['phone']);
+            if (! IoTeCService::validatePhone($normalizedPhone)) {
+                return response()->json([
+                    'error' => 'Enter a valid Ugandan phone number, such as 0700 000 000 or +256700000000.',
+                    'code' => 'INVALID_PHONE',
+                ], 422);
+            }
+            $existingPhoneUser = $this->findUserByPhone($normalizedPhone);
+            if ($existingPhoneUser && $existingPhoneUser->id !== $user->id) {
+                return response()->json(['error' => 'That phone number is already linked to another account.', 'code' => 'PHONE_IN_USE'], 422);
+            }
+            $profile['phone'] = $normalizedPhone;
+        }
+        $user->update($profile);
 
         return response()->json([
             'message' => 'Profile updated successfully',
@@ -690,6 +750,7 @@ class AuthController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'phone' => $user->phone,
+                'auth_methods' => $this->authMethods($user),
                 'avatar' => $user->avatar,
                 'plan' => $user->plan,
                 'planStatus' => $user->plan_status,
@@ -713,7 +774,7 @@ class AuthController extends Controller
         }
 
         // Delete all user tokens
-        $user->tokens()->delete();
+        app(AuthSessionService::class)->revokeAllSessions($user);
 
         // Delete user account
         $user->delete();
@@ -738,22 +799,22 @@ class AuthController extends Controller
     public function changePassword(Request $request)
     {
         $validated = $request->validate([
-            'current_password' => 'required|string',
+            'current_password' => 'nullable|string',
             'password' => 'required|string|min:8|confirmed',
         ]);
 
         $user = $request->user();
-        if (! Hash::check($validated['current_password'], $user->password)) {
+        if ($user->password_set_at && (! isset($validated['current_password']) || ! Hash::check($validated['current_password'], $user->password))) {
             return response()->json([
                 'error' => 'The current password is incorrect.',
                 'code' => 'CURRENT_PASSWORD_INVALID',
             ], 422);
         }
 
-        $user->forceFill(['password' => Hash::make($validated['password'])])->save();
+        $user->forceFill(['password' => Hash::make($validated['password']), 'password_set_at' => now()])->save();
         // A password change is a security boundary: revoke every device and
         // require a fresh sign-in everywhere.
-        $user->tokens()->delete();
+        app(AuthSessionService::class)->revokeAllSessions($user);
 
         return response()->json(['message' => 'Password changed successfully.']);
     }
@@ -776,36 +837,35 @@ class AuthController extends Controller
 
             // Reuse shared handler for Google auth
             [$user, $isNewUser] = $this->findOrCreateUserFromGoogleUser($googleUser, $request);
-            if ($isNewUser) {
-                app(PartnerAttributionService::class)->attributeFromRequest($user, $request, 'referral_link');
-            }
+            app(PartnerAttributionService::class)->attributeFromRequest($user, $request, 'login_recovery');
 
-            // The callback currently transports the bearer through a one-time
-            // redirect. Do not expose a longer-lived refresh token in the URL.
-            $token = $user->createToken('web_google')->plainTextToken;
-
-            // Redirect to frontend with token
-            $frontendUrl = env('FRONTEND_URL', 'http://localhost:3000');
-
-            return redirect("{$frontendUrl}/auth/callback?token={$token}&new=".($isNewUser ? '1' : '0').'&user='.urlencode(json_encode([
-                'id' => $user->id,
-                'name' => $user->name,
-                'email' => $user->email,
-            ])));
+            // Finish in the browser so its installation ID is bound before
+            // issuing credentials. The URL carries only a short-lived one-use proof.
+            $proof = Str::random(80);
+            WebBridgeToken::create([
+                'user_id' => $user->id, 'token_hash' => hash('sha256', $proof),
+                'next_path' => '/dashboard', 'expires_at' => now()->addMinutes(2),
+                'issued_ip' => $request->ip(),
+                'issued_user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
+            ]);
+            return redirect()->to($this->frontendUrls->url('/auth/callback', [
+                'bridge_token' => $proof, 'new' => $isNewUser ? '1' : '0',
+            ]))->header('Cache-Control', 'no-store')->header('Referrer-Policy', 'no-referrer');
 
         } catch (HttpResponseException $e) {
-            $frontendUrl = env('FRONTEND_URL', 'http://localhost:3000');
-
-            return redirect("{$frontendUrl}/auth/callback?error=account_access_unavailable");
+            return redirect()->to($this->frontendUrls->url('/auth/callback', [
+                'error' => 'account_access_unavailable',
+            ]));
         } catch (\Exception $e) {
             \Log::error('Google OAuth error: '.$e->getMessage(), [
                 'trace' => $e->getTraceAsString(),
                 'file' => $e->getFile(),
                 'line' => $e->getLine(),
             ]);
-            $frontendUrl = env('FRONTEND_URL', 'http://localhost:3000');
 
-            return redirect("{$frontendUrl}/auth/callback?error=".urlencode($e->getMessage()));
+            return redirect()->to($this->frontendUrls->url('/auth/callback', [
+                'error' => 'authentication_failed',
+            ]));
         }
     }
 
@@ -828,7 +888,8 @@ class AuthController extends Controller
      */
     public function forgotPassword(Request $request)
     {
-        $validator = Validator::make($request->all(), [
+        $email = Str::lower(trim((string) $request->input('email')));
+        $validator = Validator::make(['email' => $email], [
             'email' => 'required|email',
         ]);
 
@@ -839,7 +900,7 @@ class AuthController extends Controller
             ], 422);
         }
 
-        $user = User::where('email', $request->email)->first();
+        $user = User::where('email', $email)->first();
 
         if (! $user) {
             // Don't reveal if user exists or not for security
@@ -849,13 +910,16 @@ class AuthController extends Controller
         }
 
         // Create password reset token
-        $passwordReset = PasswordReset::createForEmail($user->email);
+        $passwordReset = PasswordReset::createForEmail($email);
 
         // Send password reset email using EmailService
-        $emailSent = EmailService::send($user->email, 'password_reset', [
-            'email' => $user->email,
+        $emailSent = EmailService::queue($email, 'password_reset', [
+            'email' => $email,
             'token' => $passwordReset->token,
-            'reset_url' => (config('app.frontend_url') ?? env('FRONTEND_URL', 'http://localhost:3000')).'/reset-password?token='.$passwordReset->token.'&email='.urlencode($user->email),
+            'reset_url' => $this->frontendUrls->url('/reset-password', [
+                'token' => $passwordReset->token,
+                'email' => $user->email,
+            ]),
         ]);
 
         if (! $emailSent) {
@@ -874,7 +938,8 @@ class AuthController extends Controller
      */
     public function resetPassword(Request $request)
     {
-        $validator = Validator::make($request->all(), [
+        $email = Str::lower(trim((string) $request->input('email')));
+        $validator = Validator::make(array_merge($request->all(), ['email' => $email]), [
             'email' => 'required|email',
             'token' => 'required|string',
             'password' => 'required|string|min:8|confirmed',
@@ -889,13 +954,13 @@ class AuthController extends Controller
 
         $passwordReset = PasswordReset::findByToken($request->token);
 
-        if (! $passwordReset || ! $passwordReset->isValid() || $passwordReset->email !== $request->email) {
+        if (! $passwordReset || ! $passwordReset->isValid() || $passwordReset->email !== $email) {
             return response()->json([
                 'error' => 'Invalid or expired reset token',
             ], 422);
         }
 
-        $user = User::where('email', $request->email)->first();
+        $user = User::where('email', $email)->first();
 
         if (! $user) {
             return response()->json([
@@ -906,13 +971,14 @@ class AuthController extends Controller
         // Update password
         $user->update([
             'password' => Hash::make($request->password),
+            'password_set_at' => now(),
         ]);
 
         // Mark token as used
         $passwordReset->update(['used' => true]);
 
         // Invalidate all existing tokens for this user
-        $user->tokens()->delete();
+        app(AuthSessionService::class)->revokeAllSessions($user);
 
         return response()->json([
             'message' => 'Password reset successful. Please login with your new password.',
@@ -929,6 +995,7 @@ class AuthController extends Controller
             'partner_referral_code' => 'nullable|string|max:64',
             'partner_campaign' => 'nullable|string|max:128',
             'discovery_source' => 'nullable|string|max:64',
+            'partner_click_id' => 'nullable|uuid',
         ]);
 
         if ($validator->fails()) {
@@ -938,18 +1005,21 @@ class AuthController extends Controller
             ], 422);
         }
 
+        $failureStage = 'provider_exchange';
+
         try {
             $googleUser = Socialite::driver('google')->stateless()->userFromToken($request->input('access_token'));
 
-            [$user, $isNewUser] = $this->findOrCreateUserFromGoogleUser($googleUser, $request);
-            if ($isNewUser) {
-                app(PartnerAttributionService::class)->attributeFromRequest(
-                    $user,
-                    $request,
-                    $this->partnerAttributionMethod($request)
-                );
-            }
+            $failureStage = 'account_resolution';
+            [$user, $isNewUser] = $this->findOrCreateUserFromGoogleUser($googleUser, $request, $failureStage);
+            $failureStage = 'partner_attribution';
+            app(PartnerAttributionService::class)->attributeFromRequest(
+                $user,
+                $request,
+                $isNewUser ? $this->partnerAttributionMethod($request) : 'login_recovery'
+            );
 
+            $failureStage = 'session_creation';
             $token = $this->authSessions->issue($user, 'app');
 
             return response()->json([
@@ -957,18 +1027,41 @@ class AuthController extends Controller
                 'data' => $this->buildAuthPayload($user, $token, 'google', $isNewUser, false),
             ]);
         } catch (HttpResponseException $e) {
-            return $e->getResponse();
+            $response = $e->getResponse();
+            if ($response instanceof \Illuminate\Http\JsonResponse) {
+                $payload = $response->getData(true);
+                if (is_array($payload) && ! isset($payload['code'])) {
+                    $payload['code'] = $this->googleMobileFailureCode($failureStage);
+                    $response->setData($payload);
+                }
+            }
+
+            return $response;
         } catch (\Exception $e) {
-            \Log::error('Google mobile OAuth error: '.$e->getMessage(), [
-                'trace' => $e->getTraceAsString(),
-                'file' => $e->getFile(),
+            \Log::error('Google mobile OAuth error', [
+                'stage' => $failureStage,
+                'exception' => class_basename($e),
                 'line' => $e->getLine(),
             ]);
 
             return response()->json([
                 'error' => 'Failed to authenticate with Google',
+                'code' => $this->googleMobileFailureCode($failureStage),
             ], 500);
         }
+    }
+
+    private function googleMobileFailureCode(string $stage): string
+    {
+        return match ($stage) {
+            'provider_exchange' => 'GOOGLE_PROVIDER_FAILED',
+            'account_lookup' => 'GOOGLE_ACCOUNT_LOOKUP_FAILED',
+            'account_creation' => 'GOOGLE_ACCOUNT_CREATION_FAILED',
+            'account_link' => 'GOOGLE_ACCOUNT_LINK_FAILED',
+            'session_creation' => 'GOOGLE_SESSION_CREATION_FAILED',
+            'partner_attribution' => 'GOOGLE_ATTRIBUTION_FAILED',
+            default => 'GOOGLE_AUTH_FAILED',
+        };
     }
 
     /**
@@ -1127,15 +1220,18 @@ class AuthController extends Controller
 
         try {
             [$user, $isNewUser] = $this->findOrCreateUserForPhoneAuth($phone, $request);
-            if ($isNewUser) {
-                app(PartnerAttributionService::class)->attributeFromRequest($user, $request, 'referral_link');
-            } elseif ($response = $this->registrationSecurity->login($request, $user, array_filter([
+            if (! $isNewUser && $response = $this->registrationSecurity->login($request, $user, array_filter([
                 'DISPLAY_NAME' => $user->name,
                 'EMAIL' => $user->email,
                 'PHONE' => $user->phone,
             ]))) {
                 return $response;
             }
+            app(PartnerAttributionService::class)->attributeFromRequest(
+                $user,
+                $request,
+                $isNewUser ? $this->partnerAttributionMethod($request) : 'login_recovery'
+            );
         } catch (HttpResponseException $e) {
             return $e->getResponse();
         } catch (\RuntimeException $e) {
@@ -1180,6 +1276,7 @@ class AuthController extends Controller
             'partner_referral_code' => 'nullable|string|max:64',
             'partner_campaign' => 'nullable|string|max:128',
             'discovery_source' => 'nullable|string|max:64',
+            'partner_click_id' => 'nullable|uuid',
         ]);
 
         if ($validator->fails()) {
@@ -1268,12 +1365,6 @@ class AuthController extends Controller
 
             $isNewUser = true;
             $this->registrationSecurity->stampNewUser($user, $request, 'APPLE_REGISTRATION');
-            app(PartnerAttributionService::class)->attributeFromRequest(
-                $user,
-                $request,
-                $this->partnerAttributionMethod($request)
-            );
-
             if ($email) {
                 EmailService::sendWelcome($user->email, $user->name);
             }
@@ -1291,6 +1382,12 @@ class AuthController extends Controller
                 'raw_profile' => $appleClaims ?: $social?->raw_profile,
                 'last_login_at' => now(),
             ]
+        );
+
+        app(PartnerAttributionService::class)->attributeFromRequest(
+            $user,
+            $request,
+            $isNewUser ? $this->partnerAttributionMethod($request) : 'login_recovery'
         );
 
         $token = $this->authSessions->issue($user, 'app');
@@ -1385,13 +1482,14 @@ class AuthController extends Controller
      *
      * @return array{0: User, 1: bool} [user, isNewUser]
      */
-    protected function findOrCreateUserFromGoogleUser($googleUser, Request $request): array
+    protected function findOrCreateUserFromGoogleUser($googleUser, Request $request, ?string &$failureStage = null): array
     {
         $isNewUser = false;
 
         $email = $googleUser->getEmail();
         $googleId = $googleUser->getId();
 
+        $failureStage = 'account_lookup';
         $social = null;
         if ($googleId) {
             $social = SocialAccount::where('provider', 'google')
@@ -1410,6 +1508,7 @@ class AuthController extends Controller
             'EMAIL' => $email,
             'GOOGLE_SUB' => $googleId,
         ]);
+        $failureStage = $user ? 'account_lookup' : 'account_creation';
         $securityResponse = $user
             ? $this->registrationSecurity->login($request, $user, $identities)
             : $this->registrationSecurity->registration($request, $identities, true);
@@ -1452,6 +1551,7 @@ class AuthController extends Controller
         }
 
         if ($googleId) {
+            $failureStage = 'account_link';
             SocialAccount::updateOrCreate(
                 [
                     'provider' => 'google',
@@ -1531,8 +1631,9 @@ class AuthController extends Controller
             ], 422);
         }
 
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($request) {
         $tokenHash = hash('sha256', (string) $request->input('bridge_token'));
-        $bridge = WebBridgeToken::query()
+        $bridge = WebBridgeToken::query()->lockForUpdate()
             ->where('token_hash', $tokenHash)
             ->whereNull('used_at')
             ->where('expires_at', '>', now())
@@ -1582,6 +1683,7 @@ class AuthController extends Controller
                 $this->buildAuthPayload($user, $token, 'web_bridge', false, false),
                 ['next_path' => $nextPath]
             ),
-        ]);
+        ])->header('Cache-Control', 'no-store');
+        }, 3);
     }
 }

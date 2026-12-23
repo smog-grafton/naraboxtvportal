@@ -2,73 +2,46 @@
 
 namespace App\Console\Commands;
 
+use App\Jobs\ReconcilePawaPayTransaction;
 use App\Models\PaymentGateway;
 use App\Models\PaymentTransaction;
-use App\Services\PawaPayService;
-use App\Services\PaymentApprovalService;
 use Illuminate\Console\Command;
 
 class PawapayReconcilePending extends Command
 {
-    protected $signature = 'pawapay:reconcile-pending {--minutes=5}';
+    protected $signature = 'pawapay:reconcile-pending {--minutes=5} {--limit=250}';
 
-    protected $description = 'Reconcile stale pending PawaPay deposits';
+    protected $description = 'Queue stale pending PawaPay deposits for priority reconciliation';
 
-    public function handle(PawaPayService $pawaPayService): int
+    public function handle(): int
     {
         $minutes = (int) $this->option('minutes');
         $gateway = PaymentGateway::query()->where('slug', 'pawapay')->first();
         if (! $gateway) {
             $this->warn('PawaPay gateway not found.');
+
             return self::SUCCESS;
         }
 
         $cutoff = now()->subMinutes($minutes);
-        $transactions = PaymentTransaction::query()
+        $transactionIds = PaymentTransaction::query()
             ->where('payment_gateway_id', $gateway->id)
             ->where('status', 'PENDING')
             ->where('created_at', '<=', $cutoff)
-            ->get();
+            ->orderBy('id')
+            ->limit(max(1, (int) $this->option('limit')))
+            ->pluck('id');
 
-        if ($transactions->isEmpty()) {
+        if ($transactionIds->isEmpty()) {
             return self::SUCCESS;
         }
 
-        $updated = 0;
-        foreach ($transactions as $transaction) {
-            $depositId = $transaction->external_reference;
-            if (! $depositId) {
-                continue;
-            }
-
-            $result = $pawaPayService->checkDepositStatus($depositId);
-            $status = $result['normalized_status'] ?? 'PENDING';
-            $body = $result['body'] ?? [];
-            $failureReason = $pawaPayService->extractFailureReason($body);
-
-            if ($status === 'PENDING') {
-                continue;
-            }
-
-            $transaction->update([
-                'status' => $status,
-                'failure_reason' => $failureReason,
-                'raw_response' => $body,
-                'gateway_response' => array_merge($transaction->gateway_response ?? [], ['reconcile' => $body]),
-            ]);
-
-            if ($status === 'SUCCESS') {
-                PaymentApprovalService::grantAccess($transaction);
-            }
-
-            $updated++;
+        foreach ($transactionIds as $transactionId) {
+            ReconcilePawaPayTransaction::dispatch((int) $transactionId);
         }
 
-        if ($updated > 0) {
-            $this->info("Reconciled {$updated} PawaPay transaction(s).");
-        }
+        $this->info("Queued {$transactionIds->count()} PawaPay transaction(s) for reconciliation.");
 
         return self::SUCCESS;
     }
 }
-

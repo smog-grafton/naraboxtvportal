@@ -6,6 +6,7 @@ use App\Models\Partner;
 use App\Models\PartnerAttribution;
 use App\Models\Role;
 use App\Models\User;
+use App\Services\AuthSessionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Socialite\Contracts\User as SocialiteUser;
 use Laravel\Socialite\Facades\Socialite;
@@ -55,5 +56,47 @@ class GoogleMobilePartnerAttributionTest extends TestCase
             ->where('partner_id', $partner->id)
             ->where('attribution_method', 'registration_selection')
             ->exists());
+    }
+
+    public function test_google_provider_failures_return_a_safe_stage_code(): void
+    {
+        config(['api.enabled' => false]);
+
+        $provider = Mockery::mock();
+        $provider->shouldReceive('stateless')->andReturnSelf();
+        $provider->shouldReceive('userFromToken')->with('private-google-token')
+            ->andThrow(new \RuntimeException('private-google-token must not escape'));
+        Socialite::shouldReceive('driver')->with('google')->andReturn($provider);
+
+        $this->postJson('/api/v1/auth/google/mobile', ['access_token' => 'private-google-token'])
+            ->assertStatus(500)
+            ->assertJsonPath('code', 'GOOGLE_PROVIDER_FAILED')
+            ->assertDontSee('private-google-token');
+    }
+
+    public function test_google_session_failures_return_a_safe_stage_code(): void
+    {
+        config(['api.enabled' => false]);
+        $role = Role::query()->create(['name' => 'customer', 'display_name' => 'Customer']);
+
+        $googleUser = Mockery::mock(SocialiteUser::class);
+        $googleUser->shouldReceive('getEmail')->andReturn('session-google-user@example.com');
+        $googleUser->shouldReceive('getId')->andReturn('google-session-failure');
+        $googleUser->shouldReceive('getName')->andReturn('Google Session User');
+        $googleUser->shouldReceive('getAvatar')->andReturn(null);
+
+        $provider = Mockery::mock();
+        $provider->shouldReceive('stateless')->andReturnSelf();
+        $provider->shouldReceive('userFromToken')->with('private-google-token')->andReturn($googleUser);
+        Socialite::shouldReceive('driver')->with('google')->andReturn($provider);
+
+        $this->mock(AuthSessionService::class, function ($mock): void {
+            $mock->shouldReceive('issue')->once()->andThrow(new \RuntimeException('private-google-token must not escape'));
+        });
+
+        $this->postJson('/api/v1/auth/google/mobile', ['access_token' => 'private-google-token'])
+            ->assertStatus(500)
+            ->assertJsonPath('code', 'GOOGLE_SESSION_CREATION_FAILED')
+            ->assertDontSee('private-google-token');
     }
 }

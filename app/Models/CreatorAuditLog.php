@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class CreatorAuditLog extends Model
 {
@@ -19,5 +20,10 @@ class CreatorAuditLog extends Model
             'new_values' => 'array',
             'metadata' => 'array',
         ];
+    }
+
+    public function actor(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'actor_id');
     }
 }

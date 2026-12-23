@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class PlaybackSession extends Model
 {
     protected $fillable = [
+        'device_session_id', 'stream_owner_user_id', 'lease_expires_at',
         'session_uuid',
         'user_id',
         'media_id',
@@ -34,6 +35,7 @@ class PlaybackSession extends Model
     protected function casts(): array
     {
         return [
+            'lease_expires_at' => 'datetime',
             'preferences' => 'array',
             'quality_history' => 'array',
             'error_log' => 'array',

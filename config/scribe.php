@@ -63,6 +63,7 @@ return [
                 'POST api/v1/worker/sync',
                 'POST api/v1/flutterwave/webhook',
                 'POST api/v1/iotec/webhook',
+                'POST api/v1/iotec/disbursement-webhook',
                 'POST api/v1/webhooks/pawapay/deposits',
                 'POST api/v1/webhooks/pawapay/refunds',
             ],

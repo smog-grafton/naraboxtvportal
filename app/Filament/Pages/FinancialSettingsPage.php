@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Concerns\AuthorizesPageAccess;
 use App\Filament\Resources\FinancialSettingResource;
 use App\Models\FinancialSetting;
 use Filament\Forms\Components\Section;
@@ -15,6 +16,7 @@ use Filament\Pages\Page;
 
 class FinancialSettingsPage extends Page implements HasForms
 {
+    use AuthorizesPageAccess;
     use InteractsWithForms;
 
     protected static ?string $navigationIcon = 'heroicon-o-banknotes';

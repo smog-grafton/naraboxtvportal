@@ -10,6 +10,8 @@ class TvDevice extends Model
 {
     protected $fillable = [
         'user_id',
+        'device_type',
+        'revoked_at',
         'device_identifier',
         'name',
         'platform',
@@ -24,6 +26,7 @@ class TvDevice extends Model
     protected function casts(): array
     {
         return [
+            'revoked_at' => 'datetime',
             'activated_at' => 'datetime',
             'last_seen_at' => 'datetime',
             'meta' => 'array',

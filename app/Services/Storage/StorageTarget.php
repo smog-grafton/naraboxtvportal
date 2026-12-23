@@ -26,8 +26,7 @@ final class StorageTarget
         public readonly float $reservePercent,
         public readonly int $knownUsedBytes,
         public readonly ?string $knownUsedAt,
-    ) {
-    }
+    ) {}
 
     public static function fromConfig(string $key, array $config): self
     {
@@ -58,6 +57,10 @@ final class StorageTarget
 
     public function softLimitBytes(): int
     {
+        if ($this->capacityBytes <= 0) {
+            return PHP_INT_MAX;
+        }
+
         return max(0, $this->capacityBytes - $this->reserveBytes());
     }
 
@@ -82,6 +85,10 @@ final class StorageTarget
 
     public function isPastSoftLimit(?int $overrideUsedBytes = null): bool
     {
+        if ($this->capacityBytes <= 0) {
+            return false;
+        }
+
         return $this->usedBytes($overrideUsedBytes) >= $this->softLimitBytes();
     }
 
@@ -91,7 +98,23 @@ final class StorageTarget
             return false;
         }
 
+        if ($this->capacityBytes <= 0) {
+            return true;
+        }
+
         return ($this->usedBytes($overrideUsedBytes) + $expectedBytes) <= $this->softLimitBytes();
+    }
+
+    /**
+     * Build a stable public object URL without asking the filesystem adapter
+     * to guess which S3-compatible endpoint form this target uses.
+     */
+    public function publicObjectUrl(string $key): string
+    {
+        $base = $this->publicUrl !== '' ? $this->publicUrl : rtrim($this->endpoint, '/').'/'.$this->bucket;
+        $segments = array_map('rawurlencode', explode('/', ltrim($key, '/')));
+
+        return rtrim($base, '/').'/'.implode('/', $segments);
     }
 
     public function toArray(?int $overrideUsedBytes = null, ?string $health = null): array

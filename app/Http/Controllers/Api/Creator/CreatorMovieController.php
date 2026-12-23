@@ -3,16 +3,14 @@
 namespace App\Http\Controllers\Api\Creator;
 
 use App\Events\MoviePublished;
-use App\Models\Genre;
+use App\Models\Country;
 use App\Models\Movie;
+use App\Services\CreatorContentRules;
+use App\Services\CreatorContentWorkflowService;
+use App\Services\CreatorMonetizationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
-use Illuminate\Validation\Rule;
-use App\Services\CreatorContentWorkflowService;
-use App\Services\CreatorContentRules;
-use App\Services\CreatorMonetizationService;
 
 class CreatorMovieController extends CreatorBaseController
 {
@@ -20,8 +18,7 @@ class CreatorMovieController extends CreatorBaseController
         private readonly CreatorContentWorkflowService $workflow,
         private readonly CreatorMonetizationService $monetization,
         private readonly CreatorContentRules $rules
-    ) {
-    }
+    ) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -40,14 +37,14 @@ class CreatorMovieController extends CreatorBaseController
         }
 
         if ($request->has('q')) {
-            $query->where('title', 'like', '%' . $request->get('q') . '%');
+            $query->where('title', 'like', '%'.$request->get('q').'%');
         }
 
         $movies = $query->orderByDesc('created_at')->paginate(20);
 
         return response()->json([
             'success' => true,
-            'data' => $movies->getCollection()->map(fn($m) => array_merge(
+            'data' => $movies->getCollection()->map(fn ($m) => array_merge(
                 $this->formatMovie($m),
                 ['sources_count' => $m->video_sources_count]
             )),
@@ -69,58 +66,67 @@ class CreatorMovieController extends CreatorBaseController
         }
 
         $validated = $request->validate($this->rules->movie());
+        $this->monetization->assertPrices($user, $validated);
+        $this->normaliseCatalogMetadata($validated);
 
         // Handle image uploads
         $thumbnailPath = null;
         $backdropPath = null;
         if ($request->hasFile('thumbnail')) {
             $thumbnailPath = $request->file('thumbnail')->store('thumbnails', 'public');
-        } elseif (!empty($validated['thumbnail_url'])) {
+        } elseif (! empty($validated['thumbnail_url'])) {
             $thumbnailPath = $validated['thumbnail_url'];
         }
         if ($request->hasFile('backdrop')) {
             $backdropPath = $request->file('backdrop')->store('backdrops', 'public');
-        } elseif (!empty($validated['backdrop_url'])) {
+        } elseif (! empty($validated['backdrop_url'])) {
             $backdropPath = $validated['backdrop_url'];
         }
+        $logoPath = $request->hasFile('logo')
+            ? $request->file('logo')->store('logos', 'public')
+            : ($validated['logo_url'] ?? null);
 
         // Generate unique slug
         $slug = Str::slug($validated['title']);
         if ($this->resolveVjProfile($user)) {
             $vj = $this->resolveVjProfile($user);
-            $slug = $slug . '-' . ($vj ? Str::slug($vj->name) : $user->id);
+            $slug = $slug.'-'.($vj ? Str::slug($vj->name) : $user->id);
         }
         // Ensure uniqueness
         $baseSlug = $slug;
         $i = 1;
         while (Movie::where('slug', $slug)->exists()) {
-            $slug = $baseSlug . '-' . $i++;
+            $slug = $baseSlug.'-'.$i++;
         }
 
         $movieData = [
-            'title'            => $validated['title'],
-            'slug'             => $slug,
-            'description'      => $validated['description'] ?? '',
-            'media_type'       => 'MOVIE',
-            'category_id'      => $validated['category_id'] ?? 1,
-            'release_date'     => $validated['release_date'] ?? null,
-            'duration'         => $validated['duration'] ?? null,
-            'certificate'      => $validated['certificate'] ?? null,
-            'country'          => $validated['country'] ?? null,
-            'language'         => $validated['language'] ?? null,
-            'original_language'=> $validated['original_language'] ?? null,
-            'is_free'          => $validated['is_free'] ?? false,
-            'is_premium'       => $validated['is_premium'] ?? false,
-            'price_rent'       => $validated['price_rent'] ?? null,
-            'price_buy'        => $validated['price_buy'] ?? null,
-            'thumbnail'        => $thumbnailPath,
-            'backdrop'         => $backdropPath,
-            'tmdb_id'          => $validated['tmdb_id'] ?? null,
-            'tagline'          => $validated['tagline'] ?? null,
-            'rating'           => $validated['rating'] ?? 0,
-            'imdb_id'          => $validated['imdb_id'] ?? null,
-            'original_title'   => $validated['original_title'] ?? null,
-            'homepage'         => $validated['homepage'] ?? null,
+            'title' => $validated['title'],
+            'slug' => $slug,
+            'description' => $validated['description'] ?? '',
+            'media_type' => 'MOVIE',
+            'category_id' => $validated['category_id'] ?? 1,
+            'release_date' => $validated['release_date'] ?? null,
+            'duration' => $validated['duration'] ?? null,
+            'certificate' => $validated['certificate'] ?? null,
+            'country' => $validated['country'] ?? null,
+            'origin_country_code' => $validated['origin_country_code'] ?? null,
+            'production_country_codes' => $validated['production_country_codes'] ?? null,
+            'metadata_source' => $validated['metadata_source'] ?? (! empty($validated['tmdb_id']) ? 'tmdb' : 'manual'),
+            'language' => $validated['language'] ?? null,
+            'original_language' => $validated['original_language'] ?? null,
+            'is_free' => $validated['is_free'] ?? false,
+            'is_premium' => $validated['is_premium'] ?? false,
+            'price_rent' => $validated['price_rent'] ?? null,
+            'price_buy' => $validated['price_buy'] ?? null,
+            'thumbnail' => $thumbnailPath,
+            'backdrop' => $backdropPath,
+            'logo' => $logoPath,
+            'tmdb_id' => $validated['tmdb_id'] ?? null,
+            'tagline' => $validated['tagline'] ?? null,
+            'rating' => $validated['rating'] ?? 0,
+            'imdb_id' => $validated['imdb_id'] ?? null,
+            'original_title' => $validated['original_title'] ?? null,
+            'homepage' => $validated['homepage'] ?? null,
             'production_companies' => $validated['production_companies'] ?? null,
             'production_countries' => $validated['production_countries'] ?? null,
             'short_description' => $validated['short_description'] ?? null,
@@ -133,8 +139,8 @@ class CreatorMovieController extends CreatorBaseController
             'download_enabled' => $validated['download_enabled'] ?? true,
             'scheduled_for' => $validated['scheduled_for'] ?? null,
             'ownership_declaration_accepted_at' => ! empty($validated['ownership_declaration']) ? now() : null,
-            'is_active'        => false, // starts inactive until published
-            'publish_status'   => 'draft',
+            'is_active' => false, // starts inactive until published
+            'publish_status' => 'draft',
         ];
 
         // Assign ownership
@@ -144,6 +150,8 @@ class CreatorMovieController extends CreatorBaseController
         } elseif ($this->resolveMediaLibraryProfile($user)) {
             $library = $this->resolveMediaLibraryProfile($user);
             $movieData['media_library_id'] = $library?->id;
+            // A library credits the VJ who translated the title. The money stays with the library.
+            $movieData['vj_id'] = $validated['vj_id'] ?? null;
         } elseif ($user->isAdmin()) {
             $movieData['vj_id'] = $validated['vj_id'] ?? null;
         }
@@ -152,16 +160,22 @@ class CreatorMovieController extends CreatorBaseController
         $this->workflow->initialize($movie, $user, $user->isAdmin() ? 'administrator' : 'creator');
 
         // Sync genres
-        if (!empty($validated['genres'])) {
+        if (! empty($validated['genres'])) {
             $movie->genres()->sync($validated['genres']);
         }
 
         // Sync actors
-        if (!empty($validated['actors'])) {
+        if (! empty($validated['actors'])) {
             $sync = collect($validated['actors'])->mapWithKeys(function ($a, $idx) {
                 return [$a['actor_id'] => ['role' => $a['role'] ?? null, 'order' => $a['order'] ?? $idx]];
             })->toArray();
             $movie->actors()->sync($sync);
+        }
+        if (array_key_exists('catalog_collection_ids', $validated)) {
+            $movie->catalogCollections()->sync($validated['catalog_collection_ids'] ?? []);
+        }
+        if (array_key_exists('production_company_ids', $validated)) {
+            $movie->productionCompanies()->sync($validated['production_company_ids'] ?? []);
         }
 
         if (! empty($validated['monetization'])) {
@@ -173,7 +187,7 @@ class CreatorMovieController extends CreatorBaseController
         return response()->json([
             'success' => true,
             'message' => 'Movie draft created successfully.',
-            'data'    => $this->formatMovie($movie),
+            'data' => $this->formatMovie($movie),
         ], 201);
     }
 
@@ -181,17 +195,17 @@ class CreatorMovieController extends CreatorBaseController
     {
         $user = $request->user();
         $movie = $this->creatorMovieQuery($user)->with([
-            'genres', 'actors', 'videoSources', 'subtitles', 'monetizationSetting',
+            'genres', 'actors', 'catalogCollections', 'productionCompanies', 'videoSources', 'subtitles', 'monetizationSetting',
             'creatorReviews' => fn ($query) => $query->latest('reviewed_at'),
         ])->find($id);
 
-        if (!$movie) {
+        if (! $movie) {
             return response()->json(['success' => false, 'message' => 'Movie not found.'], 404);
         }
 
         return response()->json([
             'success' => true,
-            'data'    => $this->formatMovie($movie, true),
+            'data' => $this->formatMovie($movie, true),
         ]);
     }
 
@@ -200,11 +214,13 @@ class CreatorMovieController extends CreatorBaseController
         $user = $request->user();
         $movie = $this->creatorMovieQuery($user)->find($id);
 
-        if (!$movie) {
+        if (! $movie) {
             return response()->json(['success' => false, 'message' => 'Movie not found or not authorized.'], 404);
         }
 
         $validated = $request->validate($this->rules->movie(true));
+        $this->monetization->assertPrices($user, $validated, $movie);
+        $this->normaliseCatalogMetadata($validated);
 
         if ($request->hasFile('thumbnail')) {
             $validated['thumbnail'] = $request->file('thumbnail')->store('thumbnails', 'public');
@@ -220,12 +236,26 @@ class CreatorMovieController extends CreatorBaseController
         }
         unset($validated['backdrop_url']);
 
-        $genres = $validated['genres'] ?? null;
+        // The logo may also be taken away: titles without one show their name.
+        if ($request->hasFile('logo')) {
+            $validated['logo'] = $request->file('logo')->store('logos', 'public');
+        } elseif (array_key_exists('logo_url', $validated)) {
+            $validated['logo'] = $validated['logo_url'] ?: null;
+        } else {
+            unset($validated['logo']);
+        }
+        unset($validated['logo_url']);
+
+        $genres = array_key_exists('genres', $validated) ? ($validated['genres'] ?? []) : null;
         unset($validated['genres']);
-        $actors = $validated['actors'] ?? null;
+        $actors = array_key_exists('actors', $validated) ? ($validated['actors'] ?? []) : null;
         unset($validated['actors']);
         $monetization = $validated['monetization'] ?? null;
         unset($validated['monetization']);
+        $collections = array_key_exists('catalog_collection_ids', $validated) ? ($validated['catalog_collection_ids'] ?? []) : null;
+        unset($validated['catalog_collection_ids']);
+        $companies = array_key_exists('production_company_ids', $validated) ? ($validated['production_company_ids'] ?? []) : null;
+        unset($validated['production_company_ids']);
         if (array_key_exists('ownership_declaration', $validated)) {
             if ($validated['ownership_declaration']) {
                 $validated['ownership_declaration_accepted_at'] = now();
@@ -258,13 +288,19 @@ class CreatorMovieController extends CreatorBaseController
         if ($monetization !== null) {
             $this->monetization->configure($movie, $user, $monetization);
         }
+        if ($collections !== null) {
+            $movie->catalogCollections()->sync($collections);
+        }
+        if ($companies !== null) {
+            $movie->productionCompanies()->sync($companies);
+        }
 
         $movie->load('genres');
 
         return response()->json([
             'success' => true,
             'message' => 'Movie updated.',
-            'data'    => $this->formatMovie($movie),
+            'data' => $this->formatMovie($movie),
         ]);
     }
 
@@ -273,13 +309,16 @@ class CreatorMovieController extends CreatorBaseController
         $user = $request->user();
         $movie = $this->creatorMovieQuery($user)->find($id);
 
-        if (!$movie) {
+        if (! $movie) {
             return response()->json(['success' => false, 'message' => 'Movie not found or not authorized.'], 404);
         }
 
-        $movie->update(['is_active' => false, 'publish_status' => 'draft']);
+        // A draft nobody has ever been able to watch leaves the list. A title that
+        // has been live only comes down, so buyers and earnings keep their record.
+        $draft = ! $movie->published_at && ! $movie->is_active && $movie->submission_origin === 'creator';
+        $movie->update(['is_active' => false, 'publication_status' => $draft ? 'archived' : 'draft', 'publish_status' => 'draft']);
 
-        return response()->json(['success' => true, 'message' => 'Movie unpublished.']);
+        return response()->json(['success' => true, 'message' => $draft ? 'Draft removed.' : 'Movie unpublished.', 'data' => ['removed' => $draft]]);
     }
 
     public function publish(Request $request, int $id): JsonResponse
@@ -287,7 +326,7 @@ class CreatorMovieController extends CreatorBaseController
         $user = $request->user();
         $movie = $this->creatorMovieQuery($user)->find($id);
 
-        if (!$movie) {
+        if (! $movie) {
             return response()->json(['success' => false, 'message' => 'Movie not found or not authorized.'], 404);
         }
 
@@ -310,7 +349,21 @@ class CreatorMovieController extends CreatorBaseController
         return response()->json([
             'success' => true,
             'message' => $message,
-            'data'    => ['publish_status' => $movie->publish_status],
+            'data' => ['publish_status' => $movie->publish_status],
         ]);
+    }
+
+    /** @param array<string, mixed> $validated */
+    private function normaliseCatalogMetadata(array &$validated): void
+    {
+        if (! empty($validated['origin_country_code'])) {
+            $validated['origin_country_code'] = strtoupper((string) $validated['origin_country_code']);
+            if (empty($validated['country'])) {
+                $validated['country'] = Country::query()->where('code', $validated['origin_country_code'])->value('name');
+            }
+        }
+        if (isset($validated['production_country_codes'])) {
+            $validated['production_country_codes'] = array_values(array_unique(array_map('strtoupper', $validated['production_country_codes'])));
+        }
     }
 }

@@ -46,6 +46,18 @@ return [
             // manually or via incremental accounting. See StorageUsageService.
             'known_used_bytes' => (int) env('CONTABO_NBX_KNOWN_USED_BYTES', 471073193164), // ~438.66 GB
             'known_used_at' => env('CONTABO_NBX_KNOWN_USED_AT'),
+            // These flags are resolved while Laravel builds configuration.
+            // They must not be recomputed with env() at request time: env()
+            // no longer reads .env after config:cache, which previously made
+            // an explicitly configured CONTABO_NBX_* identity look like the
+            // old generic Contabo target under PHP-FPM.
+            'legacy_runtime_overrides' => [
+                'disk' => env('CONTABO_NBX_DISK') === null,
+                'bucket' => env('CONTABO_NBX_BUCKET') === null,
+                'endpoint' => env('CONTABO_NBX_ENDPOINT') === null,
+                'public_url' => env('CONTABO_NBX_PUBLIC_URL') === null,
+                'path_prefix' => env('CONTABO_NBX_PATH_PREFIX') === null,
+            ],
         ],
 
         'contabo_nb_nbx' => [

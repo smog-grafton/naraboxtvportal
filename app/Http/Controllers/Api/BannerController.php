@@ -56,7 +56,9 @@ class BannerController extends Controller
                 'name' => $banner->name,
                 'slug' => $banner->slug,
                 'type' => $banner->type,
-                'image_url' => $banner->type === 'image' ? $banner->image_path : null,
+                'image_url' => $banner->type === 'image'
+                    ? app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($banner->image_path)
+                    : null,
                 'script_content' => $banner->type === 'script' ? $banner->script_content : null,
                 'target_url' => $banner->target_url,
                 'width' => $banner->width,
@@ -71,4 +73,3 @@ class BannerController extends Controller
         ]);
     }
 }
-

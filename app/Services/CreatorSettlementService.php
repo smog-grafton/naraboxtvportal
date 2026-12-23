@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\CreatorEarning;
 use App\Models\CreatorMonetizationSetting;
 use App\Models\CreatorPermission;
 use App\Models\CreatorSettlement;
@@ -61,7 +62,7 @@ class CreatorSettlementService
                 ->whereBetween('created_at', [$start, $end])
                 ->get()
                 ->sum(fn (PaymentTransaction $transaction) => MoneyService::toMinor((string) $transaction->amount));
-            $poolBps = (int) ($settings->subscription_pool_bps ?? 4000);
+            $poolBps = app(CreatorProgramService::class)->subscriptionPoolBps();
             $poolMinor = MoneyService::share((int) $eligibleRevenue, $poolBps);
             $threshold = (int) ($settings->qualified_watch_seconds ?? 300);
             $dailyCap = max(1, (int) ($settings->max_qualified_plays_per_day ?? 3));
@@ -206,6 +207,34 @@ class CreatorSettlementService
                     'Finalized subscription creator-pool allocation.',
                     $allocation->calculation_snapshot ?? [],
                     $admin
+                );
+                CreatorEarning::firstOrCreate(
+                    ['idempotency_key' => 'subscription-earning:'.$allocation->id],
+                    [
+                        'user_id' => $user->id,
+                        'transaction_id' => null,
+                        'earning_type' => 'subscription_pool',
+                        'earnable_type' => $allocation->content_type ?: Movie::class,
+                        'earnable_id' => (int) ($allocation->content_id ?? 0),
+                        'title_snapshot' => $allocation->content?->title ?? 'Subscription creator pool',
+                        'gross_amount' => MoneyService::fromMinor((int) $allocation->amount_minor),
+                        'commission_rate' => 0,
+                        'platform_amount' => 0,
+                        'creator_amount' => MoneyService::fromMinor((int) $allocation->amount_minor),
+                        'gross_amount_minor' => (int) $allocation->amount_minor,
+                        'commissionable_amount_minor' => (int) $allocation->amount_minor,
+                        'net_amount_minor' => (int) $allocation->amount_minor,
+                        'creator_amount_minor' => (int) $allocation->amount_minor,
+                        'platform_amount_minor' => 0,
+                        'creator_share_bps' => (int) $locked->creator_pool_bps,
+                        'platform_share_bps' => 10_000 - (int) $locked->creator_pool_bps,
+                        'qualified_watch_seconds' => (int) $allocation->qualified_metric,
+                        'eligibility_status' => 'creator_eligible',
+                        'calculation_snapshot' => $allocation->calculation_snapshot,
+                        'metadata' => ['settlement_id' => $locked->id, 'period' => $locked->period],
+                        'status' => 'available',
+                        'available_at' => now(),
+                    ]
                 );
                 $creditedByUser[$user->id] = ($creditedByUser[$user->id] ?? 0) + (int) $allocation->amount_minor;
             }

@@ -1,0 +1,19 @@
+[Unit]
+Description=NaraBox TV CDN proxy transfers worker
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smogcoders
+Group=smogcoders
+WorkingDirectory=/home/smogcoders/web/portal.naraboxtv.com/public_html
+ExecStart=/usr/bin/php8.4 artisan queue:work redis --queue=cdn-proxy --sleep=1 --tries=2 --backoff=15 --memory=512 --timeout=7200 --max-time=7200
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=7230
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

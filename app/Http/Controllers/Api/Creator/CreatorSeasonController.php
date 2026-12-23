@@ -4,11 +4,11 @@ namespace App\Http\Controllers\Api\Creator;
 
 use App\Models\Episode;
 use App\Models\Season;
+use App\Services\CreatorContentRules;
+use App\Services\CreatorContentWorkflowService;
 use App\Services\TmdbService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use App\Services\CreatorContentWorkflowService;
-use App\Services\CreatorContentRules;
 use Illuminate\Support\Facades\DB;
 
 class CreatorSeasonController extends CreatorBaseController
@@ -17,8 +17,7 @@ class CreatorSeasonController extends CreatorBaseController
         private readonly TmdbService $tmdb,
         private readonly CreatorContentWorkflowService $workflow,
         private readonly CreatorContentRules $rules
-    ) {
-    }
+    ) {}
 
     /**
      * Create a season for a TV show (manual or from TMDB data).
@@ -28,21 +27,21 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $show = $this->creatorTvShowQuery($user)->find($showId);
 
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'TV show not found.'], 404);
         }
 
         $validated = $request->validate($this->rules->season());
 
         if (Season::where('tv_show_id', $show->id)->where('number', $validated['season_number'])->exists()) {
-            return response()->json(['success' => false, 'message' => 'Season ' . $validated['season_number'] . ' already exists.'], 422);
+            return response()->json(['success' => false, 'message' => 'Season '.$validated['season_number'].' already exists.'], 422);
         }
 
         $season = Season::create([
             'tv_show_id' => $show->id,
             'media_id' => null,
             'number' => $validated['season_number'],
-            'title' => $validated['title'] ?? 'Season ' . $validated['season_number'],
+            'title' => $validated['title'] ?? 'Season '.$validated['season_number'],
             'description' => $validated['description'] ?? null,
             'air_date' => $validated['air_date'] ?? null,
         ]);
@@ -64,16 +63,16 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $show = $this->creatorTvShowQuery($user)->find($showId);
 
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'TV show not found.'], 404);
         }
 
-        if (!$show->tmdb_id) {
+        if (! $show->tmdb_id) {
             return response()->json(['success' => false, 'message' => 'TV show has no TMDB ID. Add TMDB metadata first.'], 422);
         }
 
         $raw = $this->tmdb->getTvShowDetails($show->tmdb_id);
-        if (!$raw) {
+        if (! $raw) {
             return response()->json(['success' => false, 'message' => 'TMDB TV show not found.'], 404);
         }
 
@@ -82,34 +81,40 @@ class CreatorSeasonController extends CreatorBaseController
 
         foreach ($tmdbSeasons as $s) {
             $seasonNum = (int) ($s['season_number'] ?? 0);
-            if ($seasonNum === 0) continue;
+            if ($seasonNum === 0) {
+                continue;
+            }
 
             if (Season::where('tv_show_id', $show->id)->where('number', $seasonNum)->exists()) {
                 continue;
             }
 
             $seasonDetails = $this->tmdb->getSeasonDetails($show->tmdb_id, $seasonNum);
-            if (!$seasonDetails) continue;
+            if (! $seasonDetails) {
+                continue;
+            }
 
             $season = Season::create([
                 'tv_show_id' => $show->id,
                 'media_id' => null,
                 'number' => $seasonNum,
-                'title' => $seasonDetails['name'] ?? 'Season ' . $seasonNum,
+                'title' => $seasonDetails['name'] ?? 'Season '.$seasonNum,
                 'description' => $seasonDetails['overview'] ?? null,
                 'air_date' => $seasonDetails['air_date'] ?? null,
             ]);
 
             foreach ($seasonDetails['episodes'] ?? [] as $ep) {
                 $epNum = (int) ($ep['episode_number'] ?? 0);
-                if ($epNum < 1) continue;
+                if ($epNum < 1) {
+                    continue;
+                }
 
                 $episode = Episode::create([
                     'season_id' => $season->id,
                     'number' => $epNum,
-                    'title' => $ep['name'] ?? 'Episode ' . $epNum,
+                    'title' => $ep['name'] ?? 'Episode '.$epNum,
                     'description' => $ep['overview'] ?? null,
-                    'duration' => isset($ep['runtime']) && $ep['runtime'] ? $ep['runtime'] . ' min' : null,
+                    'duration' => isset($ep['runtime']) && $ep['runtime'] ? $ep['runtime'].' min' : null,
                     'thumbnail' => $this->tmdb->getImageUrl($ep['still_path'] ?? null, 'w342'),
                 ]);
                 $this->workflow->initialize($episode, $user, 'tmdb_import');
@@ -134,19 +139,19 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $season = Season::with('tvShow')->find($seasonId);
 
-        if (!$season || !$season->tvShow) {
+        if (! $season || ! $season->tvShow) {
             return response()->json(['success' => false, 'message' => 'Season not found.'], 404);
         }
 
         $show = $this->creatorTvShowQuery($user)->find($season->tv_show_id);
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'Not authorized.'], 403);
         }
 
         $validated = $request->validate($this->rules->episode());
 
         if (Episode::where('season_id', $season->id)->where('number', $validated['episode_number'])->exists()) {
-            return response()->json(['success' => false, 'message' => 'Episode ' . $validated['episode_number'] . ' already exists.'], 422);
+            return response()->json(['success' => false, 'message' => 'Episode '.$validated['episode_number'].' already exists.'], 422);
         }
 
         $thumbnail = $validated['thumbnail'] ?? null;
@@ -187,18 +192,23 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $season = Season::with('tvShow')->find($seasonId);
 
-        if (!$season || !$season->tvShow) {
+        if (! $season || ! $season->tvShow) {
             return response()->json(['success' => false, 'message' => 'Season not found.'], 404);
         }
 
         $show = $this->creatorTvShowQuery($user)->find($season->tv_show_id);
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'Not authorized.'], 403);
         }
 
         $validated = $request->validate($this->rules->season(true));
 
         if (array_key_exists('season_number', $validated)) {
+            abort_if(
+                Season::where('tv_show_id', $show->id)->where('number', $validated['season_number'])->whereKeyNot($season->id)->exists(),
+                422,
+                'Season '.$validated['season_number'].' already exists.'
+            );
             $validated['number'] = $validated['season_number'];
             unset($validated['season_number']);
         }
@@ -220,18 +230,23 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $episode = Episode::with('season.tvShow')->find($episodeId);
 
-        if (!$episode || !$episode->season) {
+        if (! $episode || ! $episode->season) {
             return response()->json(['success' => false, 'message' => 'Episode not found.'], 404);
         }
 
         $show = $this->creatorTvShowQuery($user)->find($episode->season->tv_show_id);
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'Not authorized.'], 403);
         }
 
         $validated = $request->validate($this->rules->episode(true));
 
         if (array_key_exists('episode_number', $validated)) {
+            abort_if(
+                Episode::where('season_id', $episode->season_id)->where('number', $validated['episode_number'])->whereKeyNot($episode->id)->exists(),
+                422,
+                'Episode '.$validated['episode_number'].' already exists.'
+            );
             $validated['number'] = $validated['episode_number'];
             unset($validated['episode_number']);
         }
@@ -257,12 +272,12 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $season = Season::with('tvShow')->find($seasonId);
 
-        if (!$season || !$season->tvShow) {
+        if (! $season || ! $season->tvShow) {
             return response()->json(['success' => false, 'message' => 'Season not found.'], 404);
         }
 
         $show = $this->creatorTvShowQuery($user)->find($season->tv_show_id);
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'Not authorized.'], 403);
         }
 
@@ -280,12 +295,12 @@ class CreatorSeasonController extends CreatorBaseController
         $user = $request->user();
         $episode = Episode::with('season')->find($episodeId);
 
-        if (!$episode || !$episode->season) {
+        if (! $episode || ! $episode->season) {
             return response()->json(['success' => false, 'message' => 'Episode not found.'], 404);
         }
 
         $show = $this->creatorTvShowQuery($user)->find($episode->season->tv_show_id);
-        if (!$show) {
+        if (! $show) {
             return response()->json(['success' => false, 'message' => 'Not authorized.'], 403);
         }
 
@@ -403,39 +418,14 @@ class CreatorSeasonController extends CreatorBaseController
     private function formatSeason(Season $season): array
     {
         $season->load('episodes.videoSources');
+
         return [
             'id' => $season->id,
             'season_number' => $season->number,
             'title' => $season->title,
             'air_date' => $season->air_date?->format('Y-m-d'),
             'episode_count' => $season->episodes->count(),
-            'episodes' => $season->episodes->map(fn($ep) => $this->formatEpisode($ep)),
-        ];
-    }
-
-    private function formatEpisode(Episode $episode): array
-    {
-        return [
-            'id' => $episode->id,
-            'episode_number' => $episode->number,
-            'title' => $episode->title,
-            'description' => $episode->description,
-            'duration' => $episode->duration,
-            'thumbnail' => $episode->thumbnail,
-            'release_date' => $episode->release_date?->format('Y-m-d'),
-            'translation_language' => $episode->translation_language,
-            'short_description' => $episode->short_description,
-            'tags' => $episode->tags ?? [],
-            'download_enabled' => (bool) $episode->download_enabled,
-            'is_active' => (bool) $episode->is_active,
-            'processing_status' => $episode->processing_status ?? 'not_started',
-            'editorial_status' => $episode->editorial_status ?? 'not_submitted',
-            'publication_status' => $episode->publication_status ?? 'draft',
-            'monetization_status' => $episode->monetization_status ?? 'disabled',
-            'sources_count' => $episode->relationLoaded('videoSources') ? $episode->videoSources->count() : $episode->videoSources()->count(),
-            'sources' => $episode->relationLoaded('videoSources')
-                ? $episode->videoSources->map(fn($source) => $this->formatVideoSource($source))
-                : [],
+            'episodes' => $season->episodes->map(fn ($ep) => $this->formatEpisode($ep)),
         ];
     }
 }

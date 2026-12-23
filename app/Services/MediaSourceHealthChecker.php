@@ -284,6 +284,9 @@ class MediaSourceHealthChecker
                     ]),
                 ])->save();
             });
+            if ($verified) {
+                app(ContentAutoActivationService::class)->sourceChanged($source);
+            }
         }
 
         return [

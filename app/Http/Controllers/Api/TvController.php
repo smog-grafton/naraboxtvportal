@@ -4,7 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Article;
-use App\Models\HeroSlide;
+use App\Models\Genre;
 use App\Models\LiveStream;
 use App\Models\Movie;
 use App\Models\PaymentTransaction;
@@ -17,10 +17,13 @@ use App\Models\User;
 use App\Models\UserPurchase;
 use App\Models\UserRental;
 use App\Models\UserSubscription;
+use App\Models\VJ;
 use App\Models\WatchHistory;
 use App\Services\AccountSecurityService;
 use App\Services\AuthSessionService;
+use App\Services\FrontendUrlService;
 use App\Services\PaymentApprovalService;
+use App\Services\RecommendationService;
 use App\Support\EditorialArticlePresenter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -33,224 +36,34 @@ class TvController extends Controller
     public function __construct(
         private readonly EditorialArticlePresenter $articlePresenter,
         private readonly AuthSessionService $authSessions,
+        private readonly FrontendUrlService $frontendUrls,
     ) {}
 
     public function issueDeviceCode(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'device_id' => 'nullable|string|max:255',
-            'device_name' => 'nullable|string|max:255',
-            'platform' => 'nullable|string|max:64',
-            'app_version' => 'nullable|string|max:64',
-        ]);
-
-        $device = $this->resolveDeviceFromPayload($request, $validated, null);
-        $expiresAt = now()->addMinutes(10);
-        $plainDeviceCode = Str::random(80);
-
-        $deviceCode = TvDeviceCode::create([
-            'tv_device_id' => $device?->id,
-            'user_code' => $this->generateUniqueUserCode(),
-            'device_code_hash' => hash('sha256', $plainDeviceCode),
-            'status' => TvDeviceCode::STATUS_PENDING,
-            'expires_at' => $expiresAt,
-            'issued_ip' => $request->ip(),
-            'issued_user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
-        ]);
-
-        $verificationPath = '/tv/activate?code='.urlencode($deviceCode->user_code);
-        $pairingPath = '/tv/pair?code='.urlencode($deviceCode->user_code);
-        $verificationUri = rtrim($this->frontendUrl(), '/').$verificationPath;
-        $pairingUri = rtrim($this->frontendUrl(), '/').$pairingPath;
-
-        return response()->json([
-            'data' => [
-                'device_code' => $plainDeviceCode,
-                'user_code' => $deviceCode->user_code,
-                'verification_uri' => $verificationUri,
-                'verification_path' => $verificationPath,
-                'pairing_uri' => $pairingUri,
-                'pairing_path' => $pairingPath,
-                'qr_payload' => $pairingUri,
-                'expires_at' => $expiresAt->toIso8601String(),
-                'interval' => 5,
-            ],
-        ]);
+        return response()->json(['data' => app(\App\Services\DevicePairingService::class)->issue($request)])->header('Cache-Control', 'no-store');
     }
 
     public function pollDeviceCode(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'device_code' => 'required|string|min:40|max:255',
-        ]);
-
-        $record = TvDeviceCode::query()
-            ->where('device_code_hash', hash('sha256', $validated['device_code']))
-            ->first();
-
-        if (! $record) {
-            return response()->json([
-                'error' => 'Device code is invalid.',
-                'data' => ['status' => 'INVALID'],
-            ], 404);
-        }
-
-        if ($record->expires_at->isPast() && $record->status !== TvDeviceCode::STATUS_CONSUMED) {
-            $record->update(['status' => TvDeviceCode::STATUS_EXPIRED]);
-        }
-
-        $record->forceFill(['last_polled_at' => now()])->save();
-
-        if ($record->status === TvDeviceCode::STATUS_PENDING) {
-            return response()->json([
-                'data' => [
-                    'status' => TvDeviceCode::STATUS_PENDING,
-                    'expires_at' => $record->expires_at?->toIso8601String(),
-                ],
-            ]);
-        }
-
-        if ($record->status === TvDeviceCode::STATUS_EXPIRED) {
-            return response()->json([
-                'data' => [
-                    'status' => TvDeviceCode::STATUS_EXPIRED,
-                    'expires_at' => $record->expires_at?->toIso8601String(),
-                ],
-            ], 410);
-        }
-
-        if ($record->status === TvDeviceCode::STATUS_CONSUMED) {
-            return response()->json([
-                'data' => [
-                    'status' => TvDeviceCode::STATUS_CONSUMED,
-                ],
-            ]);
-        }
-
-        $user = $record->user;
-        if (! $user) {
-            return response()->json([
-                'error' => 'The linked account no longer exists.',
-                'data' => ['status' => 'INVALID'],
-            ], 404);
-        }
-
-        if ($response = app(AccountSecurityService::class)->blockingResponse($user)) {
-            $record->update(['status' => TvDeviceCode::STATUS_EXPIRED]);
-
-            return $response;
-        }
-
-        $session = $this->authSessions->issue($user, 'tv');
-
-        $record->update([
-            'status' => TvDeviceCode::STATUS_CONSUMED,
-            'consumed_at' => now(),
-        ]);
-
-        if ($record->device) {
-            $record->device->update([
-                'user_id' => $user->id,
-                'activated_at' => $record->device->activated_at ?? now(),
-                'last_seen_at' => now(),
-                'last_ip' => request()->ip(),
-                'last_user_agent' => Str::limit((string) request()->userAgent(), 1000, ''),
-            ]);
-        }
-
-        return response()->json([
-            'data' => [
-                'status' => TvDeviceCode::STATUS_APPROVED,
-                'token' => $session['token'],
-                'refresh_token' => $session['refresh_token'],
-                'access_token_expires_at' => $session['access_token_expires_at'],
-                'refresh_token_expires_at' => $session['refresh_token_expires_at'],
-                'user' => $this->formatUser($user),
-                'device' => $this->formatDevice($record->device),
-            ],
-        ]);
+        $data = app(\App\Services\DevicePairingService::class)->poll($request);
+        if (isset($data['user'])) $data['user'] = $this->formatUser($data['user']);
+        return response()->json(['data' => $data])->header('Cache-Control', 'no-store');
     }
 
     public function inspectDeviceCode(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'user_code' => 'required|string|size:6',
-        ]);
-
-        $record = TvDeviceCode::query()
-            ->with('device')
-            ->where('user_code', strtoupper(trim($validated['user_code'])))
-            ->first();
-
-        if (! $record || $record->status === TvDeviceCode::STATUS_CONSUMED) {
-            return response()->json([
-                'error' => 'That TV code is not available.',
-                'code' => 'TV_CODE_INVALID',
-            ], 404);
-        }
-
-        if ($record->expires_at->isPast() && $record->status !== TvDeviceCode::STATUS_EXPIRED) {
-            $record->update(['status' => TvDeviceCode::STATUS_EXPIRED]);
-        }
-
-        return response()->json([
-            'data' => [
-                'status' => $record->status,
-                'expires_at' => $record->expires_at?->toIso8601String(),
-                'device' => $this->formatDevice($record->device),
-            ],
-        ]);
+        return response()->json(['data' => app(\App\Services\DevicePairingService::class)->inspect($request)])->header('Cache-Control', 'no-store');
     }
 
     public function activateDeviceCode(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'user_code' => 'required|string|max:12',
-        ]);
+        return response()->json(['data' => app(\App\Services\DevicePairingService::class)->approve($request)])->header('Cache-Control', 'no-store');
+    }
 
-        $user = $request->user();
-        if (! $user) {
-            return response()->json(['error' => 'Unauthorized'], 401);
-        }
-
-        $userCode = strtoupper(trim($validated['user_code']));
-
-        $record = TvDeviceCode::query()
-            ->where('user_code', $userCode)
-            ->where('status', TvDeviceCode::STATUS_PENDING)
-            ->where('expires_at', '>', now())
-            ->first();
-
-        if (! $record) {
-            return response()->json([
-                'error' => 'Activation code is invalid or expired.',
-            ], 422);
-        }
-
-        $record->update([
-            'user_id' => $user->id,
-            'status' => TvDeviceCode::STATUS_APPROVED,
-            'approved_at' => now(),
-            'approved_ip' => $request->ip(),
-            'approved_user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
-        ]);
-
-        if ($record->device) {
-            $record->device->update([
-                'user_id' => $user->id,
-                'activated_at' => $record->device->activated_at ?? now(),
-                'last_seen_at' => now(),
-            ]);
-        }
-
-        return response()->json([
-            'message' => 'TV device approved successfully.',
-            'data' => [
-                'status' => TvDeviceCode::STATUS_APPROVED,
-                'user_code' => $record->user_code,
-                'device' => $this->formatDevice($record->device),
-            ],
-        ]);
+    public function cancelDeviceCode(Request $request): JsonResponse
+    {
+        return response()->json(['data' => app(\App\Services\DevicePairingService::class)->cancel($request)]);
     }
 
     public function home(Request $request): JsonResponse
@@ -260,16 +73,28 @@ class TvController extends Controller
 
         $this->touchExistingDevice($request, $user);
 
-        $hero = HeroSlide::query()
+        // Keep legacy null statuses visible, matching the existing TV discovery rails.
+        $visibleHomeMedia = static fn ($query) => $query
             ->where('is_active', true)
-            ->with(['media.genres', 'media.vj', 'media.mediaLibrary'])
-            ->orderBy('order')
-            ->limit(8)
-            ->get()
-            ->map(fn (HeroSlide $slide) => $slide->media)
-            ->filter(fn ($media) => $media && $media->is_active)
-            ->values()
-            ->map(fn ($movie) => $this->formatMovieCard($movie, true))
+            ->visibleOnCurrentPlatform()
+            ->where(fn ($query) => $query->whereNull('content_status')->orWhere('content_status', 'published'));
+
+        // Curated movie and TV show slides run for three days; after that the
+        // hero fills with the newest and trending titles (shared with web/mobile).
+        $heroBadges = ['curated' => 'Featured', 'latest' => 'New on NaraBox', 'trending' => 'Trending Now'];
+        $hero = app(\App\Services\HeroFeedService::class)
+            ->entries(\App\Services\HeroFeedService::SIZE, ['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
+            ->map(function (array $entry) use ($heroBadges) {
+                $card = $entry['content'] instanceof TVShow
+                    ? $this->formatTvShowCard($entry['content'])
+                    : $this->formatMovieCard($entry['content'], true);
+
+                return array_merge($card, [
+                    'badge' => $heroBadges[$entry['source']],
+                    'hero_source' => $entry['source'],
+                    'featured_until' => $entry['slide']?->expires_at?->toIso8601String(),
+                ]);
+            })
             ->all();
 
         $rails = [];
@@ -277,7 +102,11 @@ class TvController extends Controller
         if ($user) {
             $continueWatching = WatchHistory::query()
                 ->where('user_id', $user->id)
-                ->with(['media', 'tvShow', 'episode.season.tvShow'])
+                ->with([
+                    'media' => fn ($query) => $query->withoutGlobalScopes()->with(['genres:id,name', 'vj:id,name']),
+                    'tvShow' => fn ($query) => $query->withoutGlobalScopes()->with(['genres:id,name', 'vj:id,name']),
+                    'episode.season.tvShow' => fn ($query) => $query->withoutGlobalScopes(),
+                ])
                 ->orderByDesc('last_watched_at')
                 ->limit(15)
                 ->get()
@@ -294,6 +123,18 @@ class TvController extends Controller
                     'items' => $continueWatching,
                 ];
             }
+
+            if ($because = $this->becauseYouWatchedRail($user)) {
+                $rails[] = $because;
+            }
+
+            if ($yourShows = $this->yourShowsUpdatedRail($user, $visibleHomeMedia)) {
+                $rails[] = $yourShows;
+            }
+        }
+
+        if ($updated = $this->newEpisodesRail($visibleHomeMedia)) {
+            $rails[] = $updated;
         }
 
         $liveNow = LiveStream::query()
@@ -320,11 +161,12 @@ class TvController extends Controller
             'layout' => 'poster',
             'items' => Movie::query()
                 ->where('is_active', true)
+                ->visibleOnCurrentPlatform()
                 ->where(function ($query) {
                     $query->whereNull('content_status')
                         ->orWhere('content_status', 'published');
                 })
-                ->with(['genres', 'vj', 'mediaLibrary'])
+                ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
                 ->orderByDesc('trending_score')
                 ->orderByRaw('(views_count + manual_views) DESC')
                 ->limit(16)
@@ -339,11 +181,12 @@ class TvController extends Controller
             'layout' => 'poster',
             'items' => TVShow::query()
                 ->where('is_active', true)
+                ->visibleOnCurrentPlatform()
                 ->where(function ($query) {
                     $query->whereNull('content_status')
                         ->orWhere('content_status', 'published');
                 })
-                ->with(['genres', 'vj', 'mediaLibrary'])
+                ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
                 ->orderByDesc('trending_score')
                 ->orderByRaw('(views_count + manual_views) DESC')
                 ->limit(16)
@@ -358,8 +201,10 @@ class TvController extends Controller
             'layout' => 'poster',
             'items' => Movie::query()
                 ->where('is_active', true)
+                ->visibleOnCurrentPlatform()
+                ->where(fn ($query) => $query->whereNull('content_status')->orWhere('content_status', 'published'))
                 ->whereHas('vj')
-                ->with(['genres', 'vj', 'mediaLibrary'])
+                ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
                 ->orderByDesc('trending_score')
                 ->limit(16)
                 ->get()
@@ -373,16 +218,20 @@ class TvController extends Controller
             'layout' => 'poster',
             'items' => collect(Movie::query()
                 ->where('is_active', true)
+                ->visibleOnCurrentPlatform()
+                ->where(fn ($query) => $query->whereNull('content_status')->orWhere('content_status', 'published'))
                 ->where('is_free', true)
-                ->with(['genres', 'vj', 'mediaLibrary'])
+                ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
                 ->orderByDesc('trending_score')
                 ->limit(8)
                 ->get()
                 ->map(fn (Movie $movie) => $this->formatMovieCard($movie)))
                 ->merge(TVShow::query()
                     ->where('is_active', true)
+                    ->visibleOnCurrentPlatform()
+                    ->where(fn ($query) => $query->whereNull('content_status')->orWhere('content_status', 'published'))
                     ->where('is_free', true)
-                    ->with(['genres', 'vj', 'mediaLibrary'])
+                    ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
                     ->orderByDesc('trending_score')
                     ->limit(8)
                     ->get()
@@ -392,18 +241,15 @@ class TvController extends Controller
                 ->all(),
         ];
 
-        $rails[] = [
-            'id' => 'editorial-picks',
-            'title' => 'Editorial Picks',
-            'layout' => 'landscape',
-            'items' => Article::query()
-                ->where('is_published', true)
-                ->latest('date')
-                ->limit(12)
-                ->get()
-                ->map(fn (Article $article) => $this->formatArticleCard($article))
-                ->all(),
-        ];
+        // Discovery rails: genre spotlights and VJ collections, rotated daily so
+        // the whole catalogue (not only the most-viewed titles) gets seen.
+        foreach ($this->discoveryRails($user, $visibleHomeMedia) as $index => $rail) {
+            // Interleave after the fixed rails for variety.
+            array_splice($rails, min(count($rails), 3 + $index * 2), 0, [$rail]);
+        }
+
+        $hero = $this->withFreshness($hero);
+        $rails = array_map(fn (array $rail) => ['items' => $this->withFreshness($rail['items'])] + $rail, $rails);
 
         return response()->json([
             'data' => [
@@ -411,6 +257,9 @@ class TvController extends Controller
                     'authenticated' => (bool) $user,
                     'user' => $user ? $this->formatUser($user) : null,
                     'generated_at' => now()->toIso8601String(),
+                    // Older clients ignore this; newer clients can safely use these
+                    // public rails for a shared-screen Ambient selection.
+                    'ambient_published_rails' => true,
                 ],
                 'hero' => $hero,
                 'rails' => array_values(array_filter($rails, fn (array $rail) => ! empty($rail['items']))),
@@ -428,6 +277,186 @@ class TvController extends Controller
                     ])->all(),
             ],
         ]);
+    }
+
+    /**
+     * Rows for the TV Movies and TV Shows pages: a trending spotlight, then
+     * fresh, top-rated and free rows interleaved with genre spotlights and VJ
+     * collections (the viewer's favourites first). Genre/VJ samples rotate
+     * daily so the whole catalogue gets seen; one translation per film per row.
+     */
+    public function catalog(Request $request): JsonResponse
+    {
+        /** @var User|null $user */
+        $user = Auth::guard('sanctum')->user();
+        $type = $request->query('type') === 'tv_show' ? 'tv_show' : 'movie';
+        $recommendations = app(RecommendationService::class);
+        $favoriteGenres = $recommendations->favoriteGenreIds($user, 6);
+        $favoriteVjs = collect($recommendations->discoverySignals($user)['favorite_vjs'] ?? [])->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $seed = (int) now()->format('Ymd');
+
+        $cacheKey = 'tv-catalog:v1:'.$type.':'.app(\App\Services\CatalogVisibilityService::class)->cacheDimension()
+            .':'.$seed.':'.md5(json_encode([$favoriteGenres, $favoriteVjs]));
+
+        $data = \Illuminate\Support\Facades\Cache::remember($cacheKey, now()->addMinutes(15), fn () => $this->buildCatalog($type, $favoriteGenres, $favoriteVjs, $seed));
+
+        return response()->json(['data' => $data]);
+    }
+
+    /**
+     * @param  array<int, int>  $favoriteGenres
+     * @param  array<int, int>  $favoriteVjs
+     */
+    private function buildCatalog(string $type, array $favoriteGenres, array $favoriteVjs, int $seed): array
+    {
+        $isShow = $type === 'tv_show';
+        $with = ['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'];
+        $table = $isShow ? 'tv_shows' : 'movies';
+        $base = function () use ($isShow, $table) {
+            $query = ($isShow ? TVShow::query() : Movie::query())
+                ->where("{$table}.is_active", true)
+                ->visibleOnCurrentPlatform()
+                ->where(fn ($query) => $query->whereNull("{$table}.content_status")->orWhere("{$table}.content_status", 'published'));
+            if (! $isShow) {
+                // Legacy series mirror rows live in the movies table; they belong on TV Shows.
+                $query->where(fn ($query) => $query->whereNull('movies.media_type')->orWhereRaw("UPPER(movies.media_type) NOT IN ('SERIES', 'TV_SHOW', 'TVSHOW')"));
+            }
+
+            return $query;
+        };
+        $cards = function ($query, int $limit = 16, bool $oneTranslation = true) use ($with, $isShow) {
+            $seen = [];
+
+            return $query->with($with)->limit($limit * 2)->get()->toBase()
+                ->filter(function ($title) use (&$seen, $oneTranslation) {
+                    if (! $oneTranslation) {
+                        return true;
+                    }
+                    $key = \App\Support\CatalogTitleKey::base($title->title);
+                    if ($key === '' || isset($seen[$key])) {
+                        return $key === '';
+                    }
+                    $seen[$key] = true;
+
+                    return true;
+                })
+                ->take($limit)
+                ->map(fn ($title) => $isShow ? $this->formatTvShowCard($title) : $this->formatMovieCard($title))
+                ->values()
+                ->all();
+        };
+        $noun = $isShow ? 'Series' : 'Movies';
+        $popular = fn ($query) => $query->orderByDesc('trending_score')->orderByRaw('(views_count + manual_views) DESC');
+
+        $spotlight = $cards($popular($base()->whereNotNull("{$table}.backdrop")->where("{$table}.backdrop", '!=', '')), 10);
+
+        $fixed = [];
+        if ($isShow) {
+            // Shows that gained watchable episodes in the last two weeks (new
+            // seasons included), most recent first; badges say what is new.
+            $updatedIds = app(\App\Services\Catalog\ShowFreshness::class)->recentlyUpdatedIds(40);
+            $fixed[] = ['id' => 'new-episodes', 'title' => 'New Episodes & Seasons', 'kind' => 'fresh', 'items' => $updatedIds === [] ? [] : $cards(
+                $base()->whereIn('tv_shows.id', $updatedIds)->orderByRaw('FIELD(tv_shows.id, '.implode(',', $updatedIds).')'),
+                16,
+                false,
+            )];
+        }
+        $fixed[] = ['id' => 'new-arrivals', 'title' => 'New on NaraBox', 'kind' => 'fresh', 'items' => $cards($base()->latest("{$table}.created_at")->latest("{$table}.id"))];
+        $fixed[] = ['id' => 'latest-releases', 'title' => 'Latest Releases', 'kind' => 'fresh', 'items' => $cards(
+            $base()->whereNotNull("{$table}.release_date")->where("{$table}.release_date", '<=', now())->orderByDesc("{$table}.release_date"),
+        )];
+        $fixed[] = ['id' => 'top-rated', 'title' => 'Top Rated '.$noun, 'kind' => 'quality', 'items' => $cards(
+            $base()->where("{$table}.rating", '>=', 7)->orderByDesc("{$table}.rating")->orderByDesc("{$table}.vote_count"),
+        )];
+        $fixed[] = ['id' => 'free', 'title' => 'Free '.$noun, 'kind' => 'free', 'items' => $cards($popular($base()->where("{$table}.is_free", true)))];
+        if ($isShow) {
+            $fixed[] = ['id' => 'complete-series', 'title' => 'Complete Series to Binge', 'kind' => 'quality', 'items' => $cards(
+                $base()->whereIn('tv_shows.status', ['Ended', 'Canceled'])->orderByRaw('RAND(?)', [$seed]),
+            )];
+        }
+        $fixed[] = ['id' => 'hidden-gems', 'title' => 'Hidden Gems', 'kind' => 'discovery', 'items' => $cards(
+            $base()->where("{$table}.rating", '>=', 6.5)->orderByRaw('RAND(?)', [$seed + 7]),
+        )];
+        $fixed[] = ['id' => 'throwback', 'title' => $isShow ? 'Classic Series' : 'Throwback Classics', 'kind' => 'discovery', 'items' => $cards(
+            $base()->whereNotNull("{$table}.release_date")->where("{$table}.release_date", '<', now()->subYears(15))->orderByRaw('RAND(?)', [$seed + 11]),
+        )];
+
+        // Genres: favourites first, then the largest genres for this type.
+        $relation = $isShow ? 'tvShows' : 'movies';
+        $genreIds = array_values(array_unique(array_merge($favoriteGenres, Genre::query()
+            ->withCount([$relation => fn ($query) => $query->where("{$table}.is_active", true)])
+            ->orderByDesc(\Illuminate\Support\Str::snake($relation).'_count')
+            ->limit(10)
+            ->pluck('id')
+            ->all())));
+        $genres = Genre::query()->whereIn('id', $genreIds)->get()->keyBy('id');
+        $genreRails = [];
+        foreach ($genreIds as $genreId) {
+            if (count($genreRails) >= 6 || ! ($genre = $genres->get($genreId))) {
+                continue;
+            }
+            $items = $cards($base()->whereHas('genres', fn ($query) => $query->where('genres.id', $genre->id))->orderByRaw('RAND(?)', [$seed + (int) $genre->id]));
+            if (count($items) >= 4) {
+                $genreRails[] = [
+                    'id' => 'genre-'.($genre->slug ?: $genre->id),
+                    'title' => in_array((int) $genre->id, $favoriteGenres, true) ? 'Because you like '.$genre->name : $genre->name.' '.$noun,
+                    'kind' => 'genre',
+                    'genre_id' => $genre->id,
+                    'items' => $items,
+                ];
+            }
+        }
+
+        // VJs: favourites first, then the most prolific translators for this type.
+        $vjIds = array_values(array_unique(array_merge($favoriteVjs, VJ::query()
+            ->where('is_active', true)
+            ->withCount([$relation => fn ($query) => $query->where("{$table}.is_active", true)])
+            ->orderByDesc(\Illuminate\Support\Str::snake($relation).'_count')
+            ->limit(8)
+            ->pluck('id')
+            ->all())));
+        $vjs = VJ::query()->whereIn('id', $vjIds)->get()->keyBy('id');
+        $vjRails = [];
+        foreach ($vjIds as $vjId) {
+            if (count($vjRails) >= 4 || ! ($vj = $vjs->get($vjId))) {
+                continue;
+            }
+            $items = $cards($base()->where("{$table}.vj_id", $vj->id)->orderByRaw('RAND(?)', [$seed + 1000 + (int) $vj->id]), 16, false);
+            if (count($items) >= 4) {
+                $name = preg_match('/^vj\b/i', $vj->name) ? $vj->name : 'VJ '.$vj->name;
+                $vjRails[] = [
+                    'id' => 'vj-'.$vj->id,
+                    'title' => (in_array((int) $vj->id, $favoriteVjs, true) ? 'More from ' : 'Translated by ').$name,
+                    'kind' => 'vj',
+                    'vj_id' => $vj->id,
+                    'items' => $items,
+                ];
+            }
+        }
+
+        // Fixed rows lead; genre and VJ rows are woven in after the first two.
+        $rails = array_slice($fixed, 0, 2);
+        $rest = array_slice($fixed, 2);
+        for ($i = 0; $i < max(count($genreRails), count($vjRails), count($rest)); $i++) {
+            foreach ([$genreRails[$i] ?? null, $vjRails[$i] ?? null, $rest[$i] ?? null] as $rail) {
+                if ($rail) {
+                    $rails[] = $rail;
+                }
+            }
+        }
+
+        $spotlight = $this->withFreshness($spotlight);
+        $rails = array_map(fn (array $rail) => ['items' => $this->withFreshness($rail['items'])] + $rail, $rails);
+
+        return [
+            'type' => $type,
+            'spotlight' => $spotlight,
+            'rails' => array_values(array_filter(
+                array_map(fn (array $rail) => $rail + ['layout' => 'poster'], $rails),
+                fn (array $rail) => count($rail['items']) > 0,
+            )),
+            'generated_at' => now()->toIso8601String(),
+        ];
     }
 
     public function createCheckoutSession(Request $request): JsonResponse
@@ -544,38 +573,14 @@ class TvController extends Controller
             return null;
         }
 
-        return TvDevice::updateOrCreate(
-            ['device_identifier' => $deviceIdentifier],
-            [
-                'user_id' => $user?->id,
-                'name' => $payload['device_name'] ?? null,
-                'platform' => $payload['platform'] ?? null,
-                'app_version' => $payload['app_version'] ?? null,
-                'last_seen_at' => now(),
-                'last_ip' => $request->ip(),
-                'last_user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
-            ]
-        );
+        if (! $user) return null;
+        $session = app(\App\Services\AccountDeviceService::class)->current($request, $user);
+        return $session?->device;
     }
 
     private function touchExistingDevice(Request $request, ?User $user): void
     {
-        $deviceIdentifier = trim((string) ($request->header('X-TV-Device-ID') ?? $request->query('device_id', '')));
-        if ($deviceIdentifier === '') {
-            return;
-        }
-
-        $device = TvDevice::query()->where('device_identifier', $deviceIdentifier)->first();
-        if (! $device) {
-            return;
-        }
-
-        $device->update([
-            'user_id' => $user?->id ?? $device->user_id,
-            'last_seen_at' => now(),
-            'last_ip' => $request->ip(),
-            'last_user_agent' => Str::limit((string) $request->userAgent(), 1000, ''),
-        ]);
+        if ($user) app(\App\Services\AccountDeviceService::class)->current($request, $user);
     }
 
     private function generateUniqueUserCode(): string
@@ -713,7 +718,7 @@ class TvController extends Controller
     private function formatCheckoutSession(TvCheckoutSession $session, bool $withUrls = false): array
     {
         $checkoutPath = '/tv/checkout/'.$session->uuid;
-        $checkoutUrl = rtrim($this->frontendUrl(), '/').$checkoutPath;
+        $checkoutUrl = $this->frontendUrls->url($checkoutPath);
         $transaction = $session->transaction_ref
             ? PaymentTransaction::query()
                 ->where('user_id', $session->user_id)
@@ -754,13 +759,7 @@ class TvController extends Controller
 
     private function formatUser(User $user): array
     {
-        $activeSubscription = UserSubscription::query()
-            ->where('user_id', $user->id)
-            ->where('status', 'ACTIVE')
-            ->where('expires_at', '>', now())
-            ->with('subscriptionPlan')
-            ->latest()
-            ->first();
+        $entitlement = app(\App\Services\SubscriptionEntitlementService::class)->resolve($user);
 
         $pendingSubscription = PaymentTransaction::query()
             ->where('user_id', $user->id)
@@ -776,14 +775,11 @@ class TvController extends Controller
             'email' => $user->email,
             'phone' => $user->phone,
             'avatar' => $this->imageUrl($user->avatar),
-            'plan' => $pendingSubscription?->subscriptionPlan?->name
-                ?? $activeSubscription?->subscriptionPlan?->name
-                ?? $user->plan
-                ?? 'FREE',
-            'planStatus' => $pendingSubscription
-                ? 'PENDING'
-                : ($activeSubscription ? 'ACTIVE' : ($user->plan_status ?? 'NONE')),
-            'renewalDate' => $activeSubscription?->expires_at?->format('Y-m-d') ?? $user->renewal_date?->format('Y-m-d'),
+            'plan' => $entitlement['plan_name'],
+            // A pending payment never hides valid purchased viewing access.
+            'planStatus' => $entitlement['effective_status'],
+            'renewalDate' => $entitlement['expires_at'] ? now()->parse($entitlement['expires_at'])->format('Y-m-d') : null,
+            'entitlement' => collect($entitlement)->except('subscription')->all(),
             'emailVerified' => (bool) $user->email_verified_at,
         ];
     }
@@ -804,10 +800,291 @@ class TvController extends Controller
         ];
     }
 
+    /**
+     * "Because you watched X": titles similar to the viewer's most recent title,
+     * minus everything they have already started.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function becauseYouWatchedRail(User $user): ?array
+    {
+        $recent = WatchHistory::query()
+            ->where('user_id', $user->id)
+            ->orderByDesc('last_watched_at')
+            ->limit(6)
+            ->get(['id', 'media_id', 'media_type', 'episode_id']);
+        if ($recent->isEmpty()) {
+            return null;
+        }
+
+        $watched = [];
+        foreach ($recent as $history) {
+            // Show rows keep the show id in media_id (see WatchHistory::tvShow()).
+            $watched[($history->media_type === 'TV_SHOW' ? 'show:' : 'movie:').$history->media_id] = true;
+        }
+
+        $similar = app(\App\Services\SimilarTitlesService::class);
+        foreach ($recent as $history) {
+            $source = $history->media_type === 'TV_SHOW'
+                ? TVShow::query()->where('is_active', true)->find($history->media_id)
+                : Movie::query()->where('is_active', true)->find($history->media_id);
+            if (! $source) {
+                continue;
+            }
+
+            $titles = ($source instanceof TVShow ? $similar->forTvShow($source, 18) : $similar->forMovie($source, 18))
+                ->reject(fn ($title) => isset($watched[($title instanceof TVShow ? 'show:' : 'movie:').$title->id]))
+                ->values();
+            if ($titles->count() < 4) {
+                continue;
+            }
+
+            $titles->each(fn ($title) => $title->loadMissing(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections']));
+
+            return [
+                'id' => 'because-you-watched',
+                'title' => 'Because you watched '.\App\Support\CatalogTitleKey::display($source->title),
+                'layout' => 'poster',
+                'kind' => 'personal',
+                'items' => $titles->take(16)
+                    ->map(fn ($title) => $title instanceof TVShow ? $this->formatTvShowCard($title) : $this->formatMovieCard($title))
+                    ->values()
+                    ->all(),
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * Up to four genre spotlights (the viewer's favourite genres first, then the
+     * largest genres) and three VJ collections (the viewer's VJs first, then the
+     * most prolific). Each rail is a daily-rotating sample, so older titles
+     * resurface instead of the same most-viewed titles every day.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function discoveryRails(?User $user, callable $visibleHomeMedia): array
+    {
+        $seed = (int) now()->format('Ymd');
+        $with = ['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'];
+        $recommendations = app(RecommendationService::class);
+
+        $favoriteGenres = $recommendations->favoriteGenreIds($user, 4);
+        $genreIds = $favoriteGenres;
+        if (count($genreIds) < 4) {
+            $genreIds = array_values(array_unique(array_merge($genreIds, Genre::query()
+                ->withCount(['movies' => fn ($query) => $visibleHomeMedia($query)])
+                ->orderByDesc('movies_count')
+                ->limit(8)
+                ->pluck('id')
+                ->all())));
+        }
+        $genres = Genre::query()->whereIn('id', array_slice($genreIds, 0, 4))->get()->keyBy('id');
+
+        $genreRails = [];
+        foreach (array_slice($genreIds, 0, 4) as $genreId) {
+            $genre = $genres->get($genreId);
+            if (! $genre) {
+                continue;
+            }
+            $inGenre = fn ($query) => $query->where('genres.id', $genre->id);
+            $items = Movie::query()
+                ->tap($visibleHomeMedia)
+                ->where('media_type', 'MOVIE')
+                ->whereHas('genres', $inGenre)
+                ->with($with)
+                ->orderByRaw('RAND(?)', [$seed + (int) $genre->id])
+                ->limit(12)
+                ->get()
+                ->toBase()
+                ->map(fn (Movie $movie) => $this->formatMovieCard($movie))
+                ->merge(TVShow::query()
+                    ->tap($visibleHomeMedia)
+                    ->whereHas('genres', $inGenre)
+                    ->with($with)
+                    ->orderByRaw('RAND(?)', [$seed + (int) $genre->id])
+                    ->limit(6)
+                    ->get()
+                    ->map(fn (TVShow $show) => $this->formatTvShowCard($show)))
+                ->shuffle($seed + (int) $genre->id)
+                ->take(16)
+                ->values()
+                ->all();
+            if (count($items) >= 4) {
+                $genreRails[] = [
+                    'id' => 'genre-'.($genre->slug ?: $genre->id),
+                    'title' => in_array($genre->id, $favoriteGenres, true)
+                        ? 'Because you like '.$genre->name
+                        : $genre->name.' Spotlight',
+                    'layout' => 'poster',
+                    'kind' => 'genre',
+                    'genre_id' => $genre->id,
+                    'items' => $items,
+                ];
+            }
+        }
+
+        $favoriteVjs = collect($recommendations->discoverySignals($user)['favorite_vjs'] ?? [])->pluck('id')->all();
+        $vjIds = array_values(array_unique(array_merge($favoriteVjs, VJ::query()
+            ->where('is_active', true)
+            ->withCount(['movies' => fn ($query) => $visibleHomeMedia($query)])
+            ->orderByDesc('movies_count')
+            ->limit(6)
+            ->pluck('id')
+            ->all())));
+        $vjs = VJ::query()->whereIn('id', array_slice($vjIds, 0, 3))->get()->keyBy('id');
+
+        $vjRails = [];
+        foreach (array_slice($vjIds, 0, 3) as $vjId) {
+            $vj = $vjs->get($vjId);
+            if (! $vj) {
+                continue;
+            }
+            $items = Movie::query()
+                ->tap($visibleHomeMedia)
+                ->where('vj_id', $vj->id)
+                ->with($with)
+                ->orderByRaw('RAND(?)', [$seed + 1000 + (int) $vj->id])
+                ->limit(12)
+                ->get()
+                ->toBase()
+                ->map(fn (Movie $movie) => $this->formatMovieCard($movie))
+                ->merge(TVShow::query()
+                    ->tap($visibleHomeMedia)
+                    ->where('vj_id', $vj->id)
+                    ->with($with)
+                    ->orderByRaw('RAND(?)', [$seed + 1000 + (int) $vj->id])
+                    ->limit(6)
+                    ->get()
+                    ->map(fn (TVShow $show) => $this->formatTvShowCard($show)))
+                ->take(16)
+                ->values()
+                ->all();
+            if (count($items) >= 4) {
+                $vjRails[] = [
+                    'id' => 'vj-'.$vj->id,
+                    'title' => 'More from '.(preg_match('/^vj\b/i', $vj->name) ? $vj->name : 'VJ '.$vj->name),
+                    'layout' => 'poster',
+                    'kind' => 'vj',
+                    'vj_id' => $vj->id,
+                    'items' => $items,
+                ];
+            }
+        }
+
+        // Alternate genre and VJ rails.
+        $rails = [];
+        for ($i = 0; $i < max(count($genreRails), count($vjRails)); $i++) {
+            if (isset($genreRails[$i])) {
+                $rails[] = $genreRails[$i];
+            }
+            if (isset($vjRails[$i])) {
+                $rails[] = $vjRails[$i];
+            }
+        }
+
+        return $rails;
+    }
+
+    /**
+     * Show cards (and in-progress shows) say what is new: "New Season 2",
+     * "3 New Episodes". Loaded for every card in one batch.
+     *
+     * @param  array<int, array<string, mixed>>  $cards
+     * @return array<int, array<string, mixed>>
+     */
+    private function withFreshness(array $cards): array
+    {
+        $showId = static function (array $card): ?int {
+            if (($card['type'] ?? null) === 'tv_show') {
+                return isset($card['entity_id']) ? (int) $card['entity_id'] : null;
+            }
+            if (($card['type'] ?? null) === 'continue_watching' && ($card['media_type'] ?? null) === 'TV_SHOW') {
+                return isset($card['media_id']) ? (int) $card['media_id'] : null;
+            }
+
+            return null;
+        };
+        $freshness = app(\App\Services\Catalog\ShowFreshness::class);
+        $freshness->prime(array_filter(array_map($showId, $cards)));
+
+        return array_map(function (array $card) use ($showId, $freshness) {
+            $id = $showId($card);
+            if ($id !== null) {
+                $card['freshness'] = $freshness->for($id);
+            }
+
+            return $card;
+        }, $cards);
+    }
+
+    /** Series that gained episodes in the last two weeks. */
+    private function newEpisodesRail(callable $visibleHomeMedia): ?array
+    {
+        $ids = app(\App\Services\Catalog\ShowFreshness::class)->recentlyUpdatedIds(24);
+        if ($ids === []) {
+            return null;
+        }
+        $items = $visibleHomeMedia(TVShow::query())
+            ->whereIn('id', $ids)
+            ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
+            ->orderByRaw('FIELD(id, '.implode(',', $ids).')')
+            ->limit(16)
+            ->get()
+            ->map(fn (TVShow $show) => $this->formatTvShowCard($show))
+            ->all();
+
+        return $items === [] ? null : [
+            'id' => 'new-episodes',
+            'title' => 'New Episodes & Seasons',
+            'kind' => 'fresh',
+            'layout' => 'poster',
+            'items' => $items,
+        ];
+    }
+
+    /** Shows this viewer has watched that gained episodes since: the update they care about most. */
+    private function yourShowsUpdatedRail(User $user, callable $visibleHomeMedia): ?array
+    {
+        $watched = WatchHistory::query()
+            ->where('user_id', $user->id)
+            ->where('media_type', 'TV_SHOW')
+            ->orderByDesc('last_watched_at')
+            ->limit(60)
+            ->pluck('media_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+        $ids = app(\App\Services\Catalog\ShowFreshness::class)->recentlyUpdatedIds(16, $watched);
+        if ($ids === []) {
+            return null;
+        }
+        $items = $visibleHomeMedia(TVShow::query())
+            ->whereIn('id', $ids)
+            ->with(['genres', 'vj', 'mediaLibrary', 'originCountry', 'productionCompanies', 'catalogCollections'])
+            ->orderByRaw('FIELD(id, '.implode(',', $ids).')')
+            ->get()
+            ->map(fn (TVShow $show) => $this->formatTvShowCard($show))
+            ->all();
+
+        return $items === [] ? null : [
+            'id' => 'your-shows-updated',
+            'title' => 'New Episodes of Your Shows',
+            'kind' => 'personal',
+            'layout' => 'poster',
+            'items' => $items,
+        ];
+    }
+
     private function formatWatchHistoryCard(WatchHistory $history): ?array
     {
         $media = $history->media_type === 'TV_SHOW' ? $history->tvShow : $history->media;
         if (! $media) {
+            return null;
+        }
+        if (! app(\App\Services\CatalogVisibilityService::class)->isVisible($media)) {
             return null;
         }
 
@@ -828,6 +1105,15 @@ class TvController extends Controller
             'subtitle' => $subtitle,
             'thumbnail' => $this->imageUrl($media->thumbnail ?? $history->episode?->thumbnail),
             'backdrop' => $this->imageUrl($media->backdrop ?? $media->thumbnail ?? $history->episode?->thumbnail),
+            'vj_id' => $media->vj?->id,
+            'vj_name' => $media->vj?->name,
+            'description' => $history->episode?->description ?: $media->description,
+            'genre' => $media->genres?->pluck('name')->values()->all() ?? [],
+            'rating' => $media->rating ? (float) $media->rating : null,
+            'logo' => \App\Services\CatalogMetadataPresenter::logoUrl($media->logo ?? null),
+            'preview_url' => $media->preview_url ?? null,
+            'release_year' => $media->release_date ? (int) $media->release_date->format('Y') : null,
+            'certificate' => $media->certificate ?: null,
             'progress' => [
                 'seconds' => $history->progress_seconds,
                 'total_seconds' => $history->total_seconds,
@@ -847,13 +1133,15 @@ class TvController extends Controller
         $rawMediaType = strtoupper(str_replace('-', '_', (string) ($movie->media_type ?? 'MOVIE')));
         $isSeries = in_array($rawMediaType, ['TV_SHOW', 'TVSHOW', 'SERIES'], true);
 
-        return [
+        return array_merge([
             'id' => 'movie-'.$movie->id,
             'entity_id' => $movie->id,
             'type' => 'movie',
             'media_type' => $isSeries ? 'TV_SHOW' : 'MOVIE',
             'title' => $movie->title,
             'subtitle' => $movie->vj?->name ?: $movie->mediaLibrary?->name,
+            'vj_id' => $movie->vj?->id,
+            'vj_name' => $movie->vj?->name,
             'description' => $movie->description,
             'thumbnail' => $this->imageUrl($movie->thumbnail),
             'backdrop' => $this->imageUrl($movie->backdrop ?: $movie->thumbnail),
@@ -870,17 +1158,19 @@ class TvController extends Controller
                 : ($isSeries ? 'Series' : ($movie->is_free ? 'Free' : ($movie->is_premium ? 'Premium' : null))),
             'route' => '/movies/'.$movie->id,
             'watch_route' => $isSeries ? null : '/watch/movie/'.$movie->id,
-        ];
+        ], app(\App\Services\CatalogMetadataPresenter::class)->for($movie));
     }
 
     private function formatTvShowCard(TVShow $show): array
     {
-        return [
+        return array_merge([
             'id' => 'tv-show-'.$show->id,
             'entity_id' => $show->id,
             'type' => 'tv_show',
             'title' => $show->title,
             'subtitle' => $show->vj?->name ?: $show->mediaLibrary?->name,
+            'vj_id' => $show->vj?->id,
+            'vj_name' => $show->vj?->name,
             'description' => $show->description,
             'thumbnail' => $this->imageUrl($show->thumbnail),
             'backdrop' => $this->imageUrl($show->backdrop ?: $show->thumbnail),
@@ -895,7 +1185,7 @@ class TvController extends Controller
             'badge' => $show->is_free ? 'Free' : ($show->is_premium ? 'Premium' : 'Series'),
             'route' => '/shows/'.$show->id,
             'watch_route' => '/watch/tv-show/'.$show->id,
-        ];
+        ], app(\App\Services\CatalogMetadataPresenter::class)->for($show));
     }
 
     private function formatLiveStreamCard(LiveStream $stream): array
@@ -944,11 +1234,6 @@ class TvController extends Controller
             return $path;
         }
 
-        return asset('storage/'.ltrim($path, '/'));
-    }
-
-    private function frontendUrl(): string
-    {
-        return (string) (config('app.frontend_url') ?: env('FRONTEND_URL', 'http://localhost:3000'));
+        return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 }

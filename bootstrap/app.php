@@ -1,9 +1,10 @@
 <?php
 
+use Illuminate\Auth\AuthenticationException;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
-use Illuminate\Auth\AuthenticationException;
 use Illuminate\Http\Request;
 
 return Application::configure(basePath: dirname(__DIR__))
@@ -17,7 +18,10 @@ return Application::configure(basePath: dirname(__DIR__))
         // Ensure CORS is handled first for all API routes
         $middleware->api(prepend: [
             \App\Http\Middleware\HandleCors::class,
+            \App\Http\Middleware\CatalogueResponsePolicy::class,
         ]);
+
+        $middleware->api(append: [\App\Http\Middleware\TrackDeviceSession::class]);
 
         // Also add CORS to web routes for storage files
         $middleware->web(prepend: [
@@ -56,5 +60,25 @@ return Application::configure(basePath: dirname(__DIR__))
                     'code' => 'SESSION_REAUTH_REQUIRED',
                 ], 401);
             }
+        });
+        $exceptions->render(function (QueryException $exception, Request $request) {
+            if (! $request->is('api/*')) {
+                return null;
+            }
+
+            $message = $exception->getMessage();
+            $connectionFailure = (int) $exception->getCode() === 2002
+                || str_contains($message, 'SQLSTATE[HY000] [2002]')
+                || str_contains($message, 'MySQL server has gone away')
+                || str_contains($message, 'Lost connection to MySQL server');
+            if (! $connectionFailure) {
+                return null;
+            }
+
+            return response()->json([
+                'code' => 'DATABASE_UNAVAILABLE',
+                'message' => 'NaraBox is temporarily reconnecting. Please try again shortly.',
+                'retryable' => true,
+            ], 503)->header('Retry-After', '5')->header('Cache-Control', 'no-store');
         });
     })->create();

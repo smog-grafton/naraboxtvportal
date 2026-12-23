@@ -3,18 +3,25 @@
 namespace App\Http\Controllers\Api\Creator;
 
 use App\Models\Actor;
+use App\Models\CatalogCollection;
 use App\Models\Category;
+use App\Models\Country;
 use App\Models\Genre;
+use App\Models\ProductionCompany;
 use App\Models\SubscriptionPlan;
 use App\Services\CreatorAccessService;
+use App\Services\CreatorMediaProcessingPolicy;
+use App\Services\CreatorProgramService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class CreatorFormOptionsController extends CreatorBaseController
 {
-    public function __construct(private readonly CreatorAccessService $access)
-    {
-    }
+    public function __construct(
+        private readonly CreatorAccessService $access,
+        private readonly CreatorMediaProcessingPolicy $mediaPolicy,
+        private readonly CreatorProgramService $program,
+    ) {}
 
     public function __invoke(Request $request): JsonResponse
     {
@@ -32,6 +39,8 @@ class CreatorFormOptionsController extends CreatorBaseController
                 'verified' => (bool) $profile->is_verified,
             ])
             ->values();
+        $limits = $this->program->priceLimits();
+        $processing = $this->mediaPolicy->publicConfiguration($user);
 
         return response()->json([
             'success' => true,
@@ -45,7 +54,9 @@ class CreatorFormOptionsController extends CreatorBaseController
                     ->orderBy('sort_order')
                     ->get(),
                 'managed_profiles' => $profiles,
-                'countries' => config('creator.countries', []),
+                'countries' => Country::query()->where('is_active', true)->orderBy('name')->get(['code', 'name', 'region']),
+                'catalog_collections' => CatalogCollection::query()->where('is_active', true)->orderBy('sort_order')->orderBy('name')->get(['id', 'name', 'slug', 'description']),
+                'production_companies' => ProductionCompany::query()->where('is_active', true)->orderBy('name')->get(['id', 'name', 'slug', 'country_code']),
                 'languages' => config('creator.languages', []),
                 'content_ratings' => config('creator.content_ratings', []),
                 'source_methods' => [
@@ -74,18 +85,19 @@ class CreatorFormOptionsController extends CreatorBaseController
                     ])
                     ->values(),
                 'video' => [
-                    'max_upload_bytes' => (int) config('creator.max_upload_bytes'),
+                    'max_upload_bytes' => $this->mediaPolicy->maximumSourceBytes($user),
                     'allowed_extensions' => config('creator.allowed_video_extensions', []),
                     'allowed_mimes' => config('creator.allowed_video_mimes', []),
-                    'processing_profiles' => collect(config('creator.processing_profiles', []))
-                        ->map(fn (array $profile, string $key) => [
-                            'value' => $key,
-                            'label' => $profile['label'] ?? ucfirst($key),
-                            'max_resolution' => $profile['max_resolution'] ?? null,
-                            'hls' => collect(['480p', '720p', '1080p'])
-                                ->filter(fn (string $resolution) => (bool) ($profile['hls_'.$resolution] ?? false))
-                                ->values(),
-                        ])->values(),
+                    // The portal displays this single free-tier profile. The
+                    // server remains authoritative even when a stale client
+                    // tries to send a different processing_profile field.
+                    'creator_processing' => $processing,
+                    'processing_profiles' => [[
+                        'value' => $this->mediaPolicy->effectiveProcessing($user)['mode'],
+                        'label' => $processing['profile_label'],
+                        'max_resolution' => $processing['maximum_resolution'],
+                        'hls' => [],
+                    ]],
                 ],
                 'subtitles' => [
                     'allowed_extensions' => config('creator.subtitle_extensions', []),
@@ -94,8 +106,9 @@ class CreatorFormOptionsController extends CreatorBaseController
                 'monetization' => [
                     'currency' => 'UGX',
                     'can_request' => $this->access->canMonetize($user),
-                    'rent' => config('creator.rent'),
-                    'purchase' => config('creator.purchase'),
+                    'rent' => array_merge(config('creator.rent'), $limits['rent']),
+                    'purchase' => array_merge(config('creator.purchase'), $limits['purchase']),
+                    'creator_plan' => $this->program->currentPlanPayload($user),
                     'requires_admin_approval' => true,
                 ],
                 'permissions' => [

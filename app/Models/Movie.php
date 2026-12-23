@@ -9,14 +9,17 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Support\Str;
 
 class Movie extends Model
 {
-    use HasFactory;
     use FilterableByCountry;
+    use HasFactory;
 
     protected $fillable = [
+        'logo',
+        'preview_url',
         'title',
         'slug',
         'description',
@@ -57,6 +60,10 @@ class Movie extends Model
         'vote_count',
         'production_companies',
         'production_countries',
+        'metadata_source',
+        'origin_country_code',
+        'production_country_codes',
+        'ios_eligibility',
         'collection_id',
         // Creator ownership
         'media_library_id',
@@ -105,12 +112,14 @@ class Movie extends Model
             'vote_count' => 'integer',
             'production_companies' => 'array',
             'production_countries' => 'array',
+            'production_country_codes' => 'array',
             'submitted_for_review_at' => 'datetime',
             'approved_at' => 'datetime',
             'published_at' => 'datetime',
             'scheduled_for' => 'datetime',
             'tags' => 'array',
             'ownership_declaration_accepted_at' => 'datetime',
+            'source_defaults' => 'array',
         ];
     }
 
@@ -124,17 +133,22 @@ class Movie extends Model
         return $query->whereIn('content_status', ['published']);
     }
 
+    public function scopeVisibleOnCurrentPlatform(\Illuminate\Database\Eloquent\Builder $query): \Illuminate\Database\Eloquent\Builder
+    {
+        return app(\App\Services\CatalogVisibilityService::class)->apply($query);
+    }
+
     protected static function boot()
     {
         parent::boot();
-        
+
         static::creating(function ($movie) {
             if (empty($movie->slug)) {
                 $base = Str::slug($movie->title);
                 // Same movie (title) can exist per VJ; keep slug unique by appending VJ when present
                 if ($movie->vj_id) {
                     $vj = $movie->vj ?? VJ::find($movie->vj_id);
-                    $base .= '-' . ($vj ? $vj->slug : 'vj-' . $movie->vj_id);
+                    $base .= '-'.($vj ? $vj->slug : 'vj-'.$movie->vj_id);
                 }
                 $movie->slug = static::ensureUniqueSlug($base, null);
             }
@@ -154,12 +168,13 @@ class Movie extends Model
         $n = 0;
         while ($query->exists()) {
             $n++;
-            $slug = $base . '-' . $n;
+            $slug = $base.'-'.$n;
             $query = static::where('slug', $slug);
             if ($ignoreId !== null) {
                 $query->where('id', '!=', $ignoreId);
             }
         }
+
         return $slug;
     }
 
@@ -168,9 +183,34 @@ class Movie extends Model
         return $this->belongsTo(Category::class);
     }
 
+    public function originCountry(): BelongsTo
+    {
+        return $this->belongsTo(Country::class, 'origin_country_code', 'code');
+    }
+
+    public function productionCompanies(): MorphToMany
+    {
+        return $this->morphToMany(ProductionCompany::class, 'content', 'production_companyables')->withTimestamps();
+    }
+
+    public function catalogCollections(): MorphToMany
+    {
+        return $this->morphToMany(CatalogCollection::class, 'collectable', 'catalog_collectionables')->withTimestamps();
+    }
+
     public function vj(): BelongsTo
     {
         return $this->belongsTo(VJ::class);
+    }
+
+    public function contentTemplate(): BelongsTo
+    {
+        return $this->belongsTo(ContentTemplate::class);
+    }
+
+    public function enrichment(): \Illuminate\Database\Eloquent\Relations\MorphOne
+    {
+        return $this->morphOne(ContentEnrichment::class, 'enrichable');
     }
 
     public function mediaLibrary(): BelongsTo

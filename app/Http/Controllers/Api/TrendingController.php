@@ -31,6 +31,7 @@ class TrendingController extends Controller
         $result = $trendingService->get($type, $period, $vjId, $limit);
         $movieController = app(MovieController::class);
         $tvShowController = app(TVShowController::class);
+        app(\App\Services\Catalog\ShowFreshness::class)->prime($result['items']->filter(fn ($item) => $item instanceof TVShow)->pluck('id'));
 
         $data = $result['items']->map(function (Movie|TVShow $item) use ($movieController, $tvShowController): array {
             $payload = $item instanceof Movie
@@ -40,6 +41,7 @@ class TrendingController extends Controller
             $payload['trending'] = [
                 'score' => round((float) ($item->period_trending_score ?? 0), 2),
                 'sessions' => (int) ($item->trending_session_count ?? 0),
+                'unique_viewers' => (int) ($item->trending_unique_viewers ?? 0),
                 'watch_seconds' => (int) ($item->trending_watch_seconds ?? 0),
             ];
 

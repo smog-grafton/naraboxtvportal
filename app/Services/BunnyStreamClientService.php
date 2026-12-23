@@ -36,7 +36,7 @@ class BunnyStreamClientService
         }
 
         /** @var Response $response */
-        $response = $this->client()->post('/library/' . $this->libraryId() . '/videos', $payload);
+        $response = $this->client()->post('/library/'.$this->libraryId().'/videos', $payload);
 
         return $this->normalizeResponse($response);
     }
@@ -55,7 +55,7 @@ class BunnyStreamClientService
             return [
                 'ok' => false,
                 'status_code' => 422,
-                'error' => 'Selected local upload file does not exist in storage.',
+                'error' => 'Selected object-storage upload file does not exist.',
                 'data' => null,
                 'body' => null,
             ];
@@ -78,13 +78,12 @@ class BunnyStreamClientService
             ];
         }
 
-        $absolutePath = Storage::disk($disk)->path($path);
-        $fileHandle = fopen($absolutePath, 'rb');
+        $fileHandle = Storage::disk($disk)->readStream($path);
         if (! is_resource($fileHandle)) {
             return [
                 'ok' => false,
                 'status_code' => 500,
-                'error' => 'Failed to open local upload file for Bunny Stream.',
+                'error' => 'Failed to stream the object-storage upload file to Bunny Stream.',
                 'data' => ['video_id' => $videoId],
                 'body' => null,
             ];
@@ -151,9 +150,9 @@ class BunnyStreamClientService
             $query['collectionId'] = $collectionId;
         }
 
-        $endpoint = '/library/' . $this->libraryId() . '/videos/fetch';
+        $endpoint = '/library/'.$this->libraryId().'/videos/fetch';
         if ($query !== []) {
-            $endpoint .= '?' . http_build_query($query);
+            $endpoint .= '?'.http_build_query($query);
         }
 
         /** @var Response $response */
@@ -188,7 +187,7 @@ class BunnyStreamClientService
         }
 
         /** @var Response $response */
-        $response = $this->client()->get('/library/' . $this->libraryId() . '/videos/' . $videoId);
+        $response = $this->client()->get('/library/'.$this->libraryId().'/videos/'.$videoId);
 
         return $this->normalizeResponse($response);
     }
@@ -200,7 +199,7 @@ class BunnyStreamClientService
         }
 
         /** @var Response $response */
-        $response = $this->client()->get('/library/' . $this->libraryId() . '/videos', $query);
+        $response = $this->client()->get('/library/'.$this->libraryId().'/videos', $query);
 
         return $this->normalizeResponse($response);
     }
@@ -262,7 +261,7 @@ class BunnyStreamClientService
             'mp4_url' => $mp4Url,
             'original_url' => $originalUrl,
             'download_url' => $downloadUrl,
-            'direct_play_url' => 'https://video.bunnycdn.com/play/' . $this->libraryId() . '/' . $videoId,
+            'direct_play_url' => 'https://video.bunnycdn.com/play/'.$this->libraryId().'/'.$videoId,
             'thumbnail_url' => $thumbnailFileName !== '' ? $this->streamAssetUrl($videoId, $thumbnailFileName) : null,
             'preview_url' => $this->streamAssetUrl($videoId, 'preview.webp'),
             'qualities' => [[
@@ -312,7 +311,7 @@ class BunnyStreamClientService
 
     public function streamAssetUrl(string $videoId, string $assetPath): string
     {
-        return 'https://' . $this->pullZoneHostname() . '/' . trim($videoId, '/') . '/' . ltrim($assetPath, '/');
+        return 'https://'.$this->pullZoneHostname().'/'.trim($videoId, '/').'/'.ltrim($assetPath, '/');
     }
 
     private function resolveMp4FallbackUrl(string $videoId, array $video): ?string
@@ -327,7 +326,7 @@ class BunnyStreamClientService
             return null;
         }
 
-        return $this->streamAssetUrl($videoId, 'play_' . $height . 'p.mp4');
+        return $this->streamAssetUrl($videoId, 'play_'.$height.'p.mp4');
     }
 
     private function resolveOriginalFileUrl(string $videoId, array $video): ?string
@@ -372,10 +371,10 @@ class BunnyStreamClientService
 
     private function videoPath(string $videoId, bool $includeUploadQuery = false): string
     {
-        $path = '/library/' . $this->libraryId() . '/videos/' . $videoId;
+        $path = '/library/'.$this->libraryId().'/videos/'.$videoId;
         $enabledResolutions = trim((string) config('services.bunny_stream.enabled_resolutions', ''));
         if ($includeUploadQuery && $enabledResolutions !== '') {
-            $path .= '?' . http_build_query(['enabledResolutions' => $enabledResolutions]);
+            $path .= '?'.http_build_query(['enabledResolutions' => $enabledResolutions]);
         }
 
         return $path;

@@ -2,10 +2,13 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Concerns\AuthorizesPageAccess;
 use Filament\Pages\Page;
 
 class PawaPaySettings extends Page
 {
+    use AuthorizesPageAccess;
+
     protected static ?string $navigationIcon = 'heroicon-o-cog-6-tooth';
 
     protected static ?string $navigationLabel = 'PawaPay Settings';
@@ -23,9 +26,8 @@ class PawaPaySettings extends Page
         $baseUrl = rtrim((string) config('app.url'), '/');
 
         return [
-            'deposit' => $baseUrl . '/api/v1/webhooks/pawapay/deposits',
-            'refund' => $baseUrl . '/api/v1/webhooks/pawapay/refunds',
+            'deposit' => $baseUrl.'/api/v1/webhooks/pawapay/deposits',
+            'refund' => $baseUrl.'/api/v1/webhooks/pawapay/refunds',
         ];
     }
 }
-

@@ -41,9 +41,9 @@ class Subtitle extends Model
     public function getFullUrlAttribute(): ?string
     {
         if ($this->type === 'upload' || $this->type === 'fetched') {
-            return $this->file_path ? asset('storage/' . $this->file_path) : null;
+            return app(\App\Services\Storage\LaravelAssetUrlResolver::class)->publicUrl($this->file_path);
         }
-        
+
         return $this->url;
     }
 }

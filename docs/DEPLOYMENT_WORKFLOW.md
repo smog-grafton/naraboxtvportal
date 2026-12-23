@@ -39,12 +39,37 @@ Use this when you’ve changed code or docs and want to prepare for deploy.
 
 Run these on the server (or in your deploy script) **after** uploading files or pulling from Git.
 
+### Required web-root layout
+
+This is a Laravel requirement, not an optional deployment preference:
+
+- The **application root** contains `artisan`, `app/`, `vendor/`, and `public/`.
+- The `portal.naraboxtv.com` **document root must be the application's
+  `public/` directory** — for example
+  `/home/ACCOUNT/apps/naraboxt-lara/public`.
+- Do **not** point the domain at the application root. With a Laravel project
+  root as the document root, LiteSpeed/Apache can deny `/`, `/admin`, and
+  `/api/*` before PHP/Laravel runs, producing a server-level 403 response.
+
+On a Hostinger layout that uses `public_html`, either configure the subdomain's
+document root to `.../naraboxt-lara/public`, or make `public_html` a symlink to
+that directory where the host supports it. Do not clone the entire Laravel
+project into a public directory as a substitute for setting the document root.
+
+Before running any Laravel command, verify that the working directory is the
+application root:
+
+```bash
+test -f artisan && test -f public/index.php
+```
+
+If that command fails, stop: the deployment is in the wrong directory.
+
 ### Step 1: Go to project root
 
 ```bash
 cd /path/to/naraboxt-lara
-# e.g. on Hostinger: cd domains/portal.naraboxtv.com/public_html
-# or wherever your Laravel app root is
+# This is the application root, not necessarily the domain's public_html.
 ```
 
 ### Step 2: Install dependencies (no dev, optimized)

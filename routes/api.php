@@ -18,6 +18,7 @@ use App\Http\Controllers\Api\Creator\CreatorFormOptionsController;
 use App\Http\Controllers\Api\Creator\CreatorMovieController;
 use App\Http\Controllers\Api\Creator\CreatorPayoutMethodController;
 use App\Http\Controllers\Api\Creator\CreatorProfileController;
+use App\Http\Controllers\Api\Creator\CreatorProgramController;
 use App\Http\Controllers\Api\Creator\CreatorSeasonController;
 use App\Http\Controllers\Api\Creator\CreatorSourceController;
 use App\Http\Controllers\Api\Creator\CreatorSubtitleController;
@@ -28,6 +29,7 @@ use App\Http\Controllers\Api\Creator\CreatorWithdrawalController;
 use App\Http\Controllers\Api\CreatorController;
 use App\Http\Controllers\Api\DashboardController;
 use App\Http\Controllers\Api\DiscoveryController;
+use App\Http\Controllers\Api\RecommendationController;
 use App\Http\Controllers\Api\FlutterwaveController;
 use App\Http\Controllers\Api\HeroController;
 use App\Http\Controllers\Api\IoTeCController;
@@ -38,8 +40,8 @@ use App\Http\Controllers\Api\MovieController;
 use App\Http\Controllers\Api\NbxStorageEventController;
 use App\Http\Controllers\Api\NbxWebhookController;
 use App\Http\Controllers\Api\Partner\PartnerController;
-use App\Http\Controllers\Api\PartnerBenefitController;
 use App\Http\Controllers\Api\Partner\PartnerPayoutController;
+use App\Http\Controllers\Api\PartnerBenefitController;
 use App\Http\Controllers\Api\PawaPayController;
 use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\PlaybackReportController;
@@ -57,6 +59,7 @@ use App\Http\Controllers\Api\TVShowController;
 use App\Http\Controllers\Api\UserNotificationController;
 use App\Http\Controllers\Api\VideoFetchController;
 use App\Http\Controllers\Api\VJController;
+use App\Http\Controllers\Api\WorkerStorageTargetController;
 use App\Http\Controllers\Api\WorkerSyncController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -111,6 +114,11 @@ Route::get('/user', function (Request $request) {
 // Worker sync (Bearer PORTAL_WORKER_API_TOKEN; same value as worker's PORTAL_API_TOKEN)
 Route::post('/v1/worker/sync', [WorkerSyncController::class, 'sync'])
     ->middleware(['worker.api', 'throttle:60,1']);
+Route::get('/v1/worker/storage-targets', [WorkerStorageTargetController::class, 'index'])
+    ->middleware(['worker.api', 'throttle:60,1']);
+Route::get('/v1/worker/storage-targets/{key}', [WorkerStorageTargetController::class, 'show'])
+    ->where('key', '[A-Za-z0-9_-]+')
+    ->middleware(['worker.api', 'throttle:60,1']);
 
 // Public API routes (app-facing; protected by API key middleware when enabled)
 Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(function () {
@@ -119,7 +127,7 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
         ->middleware('throttle:20,1');
     // Authentication routes
     Route::post('/auth/register', [AuthController::class, 'register']);
-    Route::post('/auth/login', [AuthController::class, 'login']);
+    Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
     Route::post('/auth/refresh', [AuthController::class, 'refresh']);
     Route::post('/auth/phone/request-otp', [AuthController::class, 'requestPhoneOtp']);
     Route::post('/auth/phone/verify-otp', [AuthController::class, 'verifyPhoneOtp']);
@@ -127,17 +135,22 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
     Route::post('/auth/apple/mobile', [AuthController::class, 'appleMobile']);
     Route::post('/auth/verify-email', [AuthController::class, 'verifyEmail']);
     Route::post('/auth/resend-verification', [AuthController::class, 'resendVerificationCode']);
-    Route::post('/auth/forgot-password', [AuthController::class, 'forgotPassword']);
-    Route::post('/auth/reset-password', [AuthController::class, 'resetPassword']);
-    Route::post('/auth/web-bridge/consume', [AuthController::class, 'consumeWebBridgeToken']);
+    Route::post('/auth/forgot-password', [AuthController::class, 'forgotPassword'])
+        ->middleware('throttle:5,1');
+    Route::post('/auth/reset-password', [AuthController::class, 'resetPassword'])
+        ->middleware('throttle:10,1');
+    Route::post('/auth/web-bridge/consume', [AuthController::class, 'consumeWebBridgeToken'])->middleware('throttle:20,1');
     Route::get('/auth/google/url', [AuthController::class, 'getGoogleAuthUrl']);
     Route::get('/auth/google', [AuthController::class, 'redirectToGoogle']);
     Route::get('/auth/google/callback', [AuthController::class, 'handleGoogleCallback']);
-    Route::post('/tv/auth/device-code', [TvController::class, 'issueDeviceCode']);
-    Route::post('/tv/auth/device-code/poll', [TvController::class, 'pollDeviceCode']);
+    Route::post('/tv/auth/device-code', [TvController::class, 'issueDeviceCode'])->middleware('throttle:10,1');
+    Route::post('/tv/auth/device-code/poll', [TvController::class, 'pollDeviceCode'])->middleware('throttle:60,1');
     Route::post('/tv/auth/device-code/inspect', [TvController::class, 'inspectDeviceCode'])
         ->middleware('throttle:30,1');
+    Route::post('/tv/auth/device-code/cancel', [TvController::class, 'cancelDeviceCode'])->middleware('throttle:20,1');
+    Route::get('/devices/settings', [\App\Http\Controllers\Api\DeviceController::class, 'settings']);
     Route::get('/tv/home', [TvController::class, 'home']);
+    Route::get('/tv/catalog', [TvController::class, 'catalog'])->middleware('throttle:60,1');
 
     // Shared time-windowed ranking for web, mobile, and TV clients.
     Route::get('/trending', TrendingController::class)->middleware('throttle:120,1');
@@ -158,9 +171,14 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
 
     // Search (comprehensive search across all content types)
     Route::get('/search', [SearchController::class, 'search']);
+    Route::get('/search/popular', [\App\Http\Controllers\Api\SearchInterestController::class, 'index'])->middleware('throttle:60,1');
+    Route::post('/search/selections', [\App\Http\Controllers\Api\SearchInterestController::class, 'record'])->middleware('throttle:20,1');
     Route::get('/discovery/release-years', [DiscoveryController::class, 'releaseYears']);
     Route::get('/discovery/by-release-year', [DiscoveryController::class, 'byReleaseYear']);
     Route::get('/discovery/latest-by-release-date', [DiscoveryController::class, 'latestByReleaseDate']);
+    // Optional Sanctum authentication personalizes this response. Guests
+    // receive the same safe, diverse discovery fallback without an auth wall.
+    Route::get('/discovery/recommendations', RecommendationController::class)->middleware('throttle:60,1');
 
     // Genres (public list for creator applications and filters)
     Route::get('/genres', function () {
@@ -170,11 +188,25 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
     });
 
     // Categories (public list for creator movie/TV form)
-    Route::get('/categories', function () {
+    Route::get('/categories', function (\App\Services\CatalogVisibilityService $visibility) {
+        $categories = \App\Models\Category::query()
+            ->when($visibility->isRestrictedIos(), function ($query): void {
+                $query->where(function ($visibleCategories): void {
+                    $visibleCategories
+                        ->whereHas('movies', fn ($movies) => $movies->visibleOnCurrentPlatform())
+                        ->orWhereHas('tvShows', fn ($shows) => $shows->visibleOnCurrentPlatform());
+                });
+            })
+            ->select('id', 'name', 'slug')
+            ->orderBy('name')
+            ->get();
+
         return response()->json([
-            'data' => \App\Models\Category::select('id', 'name', 'slug')->orderBy('name')->get(),
+            'data' => $categories,
         ]);
     });
+
+    Route::get('/catalog-collections', [\App\Http\Controllers\Api\CatalogCollectionController::class, 'index']);
 
     Route::get('/editorial-categories', function () {
         return response()->json([
@@ -267,14 +299,27 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
 
     // Protected routes (require authentication)
     Route::middleware(['auth:sanctum', 'account.security'])->group(function () {
+        // Private account-level data for entitlement-aware catalogue cards.
+        Route::get('/me/entitlements', [AccessController::class, 'entitlements']);
+
         // Auth
+        Route::post('/playback/leases/{id}', [\App\Http\Controllers\Api\PlaybackLeaseController::class, 'update'])->middleware('throttle:30,1');
+        Route::get('/subscription-sharing', [\App\Http\Controllers\Api\SubscriptionSharingController::class, 'index']);
+        Route::post('/subscription-sharing/invitations', [\App\Http\Controllers\Api\SubscriptionSharingController::class, 'invite'])->middleware('throttle:10,1');
+        Route::post('/subscription-sharing/{id}/accept', [\App\Http\Controllers\Api\SubscriptionSharingController::class, 'accept']);
+        Route::delete('/subscription-sharing/{id}', [\App\Http\Controllers\Api\SubscriptionSharingController::class, 'remove']);
+        Route::get('/devices', [\App\Http\Controllers\Api\DeviceController::class, 'index']);
+        Route::post('/devices/register', [\App\Http\Controllers\Api\DeviceController::class, 'index']);
+        Route::post('/devices/revoke-others', [\App\Http\Controllers\Api\DeviceController::class, 'revokeOthers']);
+        Route::patch('/devices/{id}', [\App\Http\Controllers\Api\DeviceController::class, 'rename']);
+        Route::delete('/devices/{id}', [\App\Http\Controllers\Api\DeviceController::class, 'revoke']);
         Route::get('/auth/me', [AuthController::class, 'me']);
         Route::put('/auth/profile', [AuthController::class, 'updateProfile']);
         Route::post('/auth/change-password', [AuthController::class, 'changePassword']);
         Route::delete('/auth/account', [AuthController::class, 'deleteAccount']);
         Route::post('/auth/logout', [AuthController::class, 'logout']);
         Route::post('/auth/web-bridge-token', [AuthController::class, 'issueWebBridgeToken']);
-        Route::post('/tv/auth/device-code/activate', [TvController::class, 'activateDeviceCode']);
+        Route::post('/tv/auth/device-code/activate', [TvController::class, 'activateDeviceCode'])->middleware('throttle:10,1');
         Route::post('/tv/checkout/sessions', [TvController::class, 'createCheckoutSession']);
         Route::get('/tv/checkout/sessions/{uuid}', [TvController::class, 'showCheckoutSession']);
         Route::post('/tv/checkout/sessions/{uuid}/attach-transaction', [TvController::class, 'attachCheckoutTransaction']);
@@ -308,6 +353,12 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
 
             // Creator content portal
             Route::get('/overview', [CreatorDashboardController::class, 'overview']);
+            Route::get('/program', [CreatorProgramController::class, 'show']);
+            Route::post('/program/subscriptions', [CreatorProgramController::class, 'subscribe']);
+            Route::get('/processing', [CreatorProgramController::class, 'processingIndex']);
+            Route::get('/assistance-requests', [CreatorProgramController::class, 'assistanceIndex']);
+            Route::post('/assistance-requests', [CreatorProgramController::class, 'requestAssistance'])
+                ->middleware('throttle:10,1');
             Route::get('/form-options', CreatorFormOptionsController::class);
             Route::get('/profile', [CreatorProfileController::class, 'show']);
             Route::post('/profile/{type}/{id}', [CreatorProfileController::class, 'update'])
@@ -334,12 +385,14 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
             Route::get('/movies/{id}/subtitles', [CreatorSubtitleController::class, 'indexForMovie']);
             Route::post('/movies/{id}/subtitles', [CreatorSubtitleController::class, 'storeForMovie']);
             Route::get('/submissions/{submissionId}', [CreatorSourceController::class, 'submissionStatus'])
-                ->whereUuid('submissionId');
+                ->whereUuid('submissionId')
+                ->middleware('throttle:6,1');
             Route::post('/submissions/{submissionId}/retry', [CreatorSourceController::class, 'retry'])
                 ->whereUuid('submissionId');
 
             // Source status and delete
-            Route::get('/sources/{id}/status', [CreatorSourceController::class, 'status']);
+            Route::get('/sources/{id}/status', [CreatorSourceController::class, 'status'])
+                ->middleware('throttle:6,1');
             Route::delete('/sources/{id}', [CreatorSourceController::class, 'destroy']);
 
             // TV Shows CRUD
@@ -407,10 +460,15 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
                 ->where('code', '[A-Za-z0-9_-]+')
                 ->middleware('throttle:20,1');
             Route::match(['get', 'post'], '/campaigns', [PartnerController::class, 'campaigns']);
+            Route::put('/campaigns/{id}', [PartnerController::class, 'updateCampaign'])
+                ->whereNumber('id')
+                ->middleware('throttle:30,1');
             Route::post('/benefits/first-movie-free/claim', [PartnerBenefitController::class, 'claimFirstMovie'])
                 ->middleware('throttle:10,1');
             Route::get('/payout-methods', [PartnerPayoutController::class, 'methods']);
             Route::post('/payout-methods', [PartnerPayoutController::class, 'storeMethod']);
+            Route::put('/payout-methods/{id}', [PartnerPayoutController::class, 'updateMethod'])->whereNumber('id');
+            Route::delete('/payout-methods/{id}', [PartnerPayoutController::class, 'deleteMethod'])->whereNumber('id');
             Route::get('/withdrawals', [PartnerPayoutController::class, 'withdrawals']);
             Route::post('/withdrawals', [PartnerPayoutController::class, 'requestWithdrawal']);
             Route::delete('/withdrawals/{id}', [PartnerPayoutController::class, 'cancelWithdrawal'])
@@ -423,6 +481,8 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
         // Payments (require email verification)
         Route::middleware('email.verified')->group(function () {
             Route::post('/payments/initiate', [PaymentController::class, 'initiate'])->middleware('payment.security');
+            Route::get('/payments/{transactionRef}/status', [PaymentController::class, 'status'])
+                ->where('transactionRef', 'NBX-[A-Za-z0-9_-]+');
             Route::post('/payments/upload-proof', [PaymentController::class, 'uploadProof']);
             Route::post('/payments/verify', [PaymentController::class, 'verify']);
 
@@ -464,7 +524,13 @@ Route::prefix('v1')->middleware(['app.api_key', 'platform.operations'])->group(f
 Route::prefix('v1')->group(function () {
     Route::post('/flutterwave/webhook', [FlutterwaveController::class, 'webhook'])
         ->middleware('throttle:120,1');
+    Route::get('/iotec/webhook', [IoTeCController::class, 'webhookInfo'])
+        ->middleware('throttle:120,1');
     Route::post('/iotec/webhook', [IoTeCController::class, 'webhook'])
+        ->middleware('throttle:120,1');
+    Route::get('/iotec/disbursement-webhook', [IoTeCController::class, 'disbursementWebhookInfo'])
+        ->middleware('throttle:120,1');
+    Route::post('/iotec/disbursement-webhook', [IoTeCController::class, 'disbursementWebhook'])
         ->middleware('throttle:120,1');
     Route::post('/webhooks/pawapay/deposits', [PawaPayController::class, 'depositWebhook'])
         ->middleware('throttle:120,1');

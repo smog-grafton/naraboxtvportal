@@ -5,12 +5,14 @@ namespace App\Services;
 use App\Models\Episode;
 use App\Models\Movie;
 use App\Models\Subscription;
+use App\Models\SubscriptionPlan;
 use App\Models\TVShow;
 use App\Models\User;
 use App\Models\UserPurchase;
 use App\Models\UserRental;
 use App\Models\UserSubscription;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Log;
 
 class MediaAccessService
 {
@@ -41,6 +43,22 @@ class MediaAccessService
      */
     public function evaluate(Movie|TVShow $media, ?User $user, bool $allowPartnerBenefits = true): array
     {
+        $decision = $this->evaluateDecision($media, $user, $allowPartnerBenefits);
+
+        // This stays at debug level in normal production logging, but gives
+        // support an exact, sanitized explanation when entitlement tracing is
+        // enabled. Do not put titles, email addresses, tokens, or phone data
+        // in this event.
+        $this->emitDecisionTrace($media, $user, $decision);
+
+        return $decision;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function evaluateDecision(Movie|TVShow $media, ?User $user, bool $allowPartnerBenefits): array
+    {
         $canRent = ! empty($media->price_rent);
         $canBuy = ! empty($media->price_buy);
         $pricing = [
@@ -49,6 +67,17 @@ class MediaAccessService
             'rent_price' => $media->price_rent,
             'buy_price' => $media->price_buy,
         ];
+
+        if ($configurationError = $this->configurationError($media)) {
+            return $this->configurationDenial($configurationError, $pricing);
+        }
+
+        if (! (bool) $media->is_free && ! (bool) $media->is_premium && ! $canRent && ! $canBuy) {
+            return $this->configurationDenial(
+                'This title does not have a valid access configuration.',
+                $pricing,
+            );
+        }
 
         if ((bool) $media->is_free) {
             return [
@@ -143,76 +172,35 @@ class MediaAccessService
                 'code' => 'PAYMENT_PENDING',
                 'pending_payment' => true,
                 'transaction_ref' => $pendingTransaction->transaction_ref,
+                'payment_state' => app(PaymentLifecycleService::class)->effectiveLocalStatus($pendingTransaction),
+                'can_retry' => false,
                 'requires_payment' => true,
                 'http_status' => 403,
             ], $pricing);
         }
 
         if ((bool) $media->is_premium) {
-            $subscription = UserSubscription::query()
-                ->where('user_id', $user->id)
-                ->where('status', 'ACTIVE')
-                ->where('expires_at', '>', now())
-                ->latest('expires_at')
-                ->first();
+            $subscriptionEntitlement = $this->subscriptionEntitlement($user);
+            $configuredPlanIds = $this->configuredSubscriptionPlanIds($media);
 
-            if ($subscription) {
+            if ($subscriptionEntitlement) {
+                if ($configuredPlanIds !== [] && ! in_array($subscriptionEntitlement['plan_id'], $configuredPlanIds, true)) {
+                    return array_merge([
+                        'has_access' => false,
+                        'access_type' => 'PREMIUM',
+                        'reason' => 'Your active subscription does not include this title.',
+                        'code' => 'PLAN_NOT_ELIGIBLE',
+                        'requires_subscription' => true,
+                        'http_status' => 403,
+                    ], $pricing);
+                }
+
                 return [
                     'has_access' => true,
                     'access_type' => 'SUBSCRIPTION',
                     'reason' => 'You have an active subscription',
                     'code' => 'ACCESS_GRANTED',
-                    'subscription_expires_at' => $subscription->expires_at?->toIso8601String(),
-                    'http_status' => 200,
-                ];
-            }
-
-            // Accounts created before user_subscriptions was introduced can
-            // still have a valid paid term in the legacy subscriptions table.
-            // Dashboard historically attempted this fallback, while playback
-            // did not, causing a customer to look subscribed on one screen and
-            // be denied on every title detail/player request.
-            $legacySubscription = Subscription::query()
-                ->where('user_id', $user->id)
-                ->whereRaw("UPPER(status) = 'ACTIVE'")
-                ->where(function ($query) {
-                    $query->whereNull('end_date')
-                        ->orWhere('end_date', '>', now());
-                })
-                ->latest('end_date')
-                ->first();
-
-            if ($legacySubscription) {
-                return [
-                    'has_access' => true,
-                    'access_type' => 'SUBSCRIPTION',
-                    'reason' => 'You have an active subscription',
-                    'code' => 'ACCESS_GRANTED',
-                    'subscription_expires_at' => $legacySubscription->end_date?->toIso8601String(),
-                    'http_status' => 200,
-                ];
-            }
-
-            // Some administrator-granted plans predate both subscription
-            // ledgers and intentionally live on the users table. Honour only
-            // records with no ledger history, so an expired paid subscription
-            // cannot be revived by a stale plan_status flag.
-            $hasSubscriptionLedger = UserSubscription::query()
-                ->where('user_id', $user->id)
-                ->exists()
-                || Subscription::query()->where('user_id', $user->id)->exists();
-            $manualPlanIsActive = ! $hasSubscriptionLedger
-                && strtoupper((string) $user->plan_status) === 'ACTIVE'
-                && strtoupper((string) $user->plan) !== 'FREE'
-                && (! $user->renewal_date || $user->renewal_date->isFuture());
-
-            if ($manualPlanIsActive) {
-                return [
-                    'has_access' => true,
-                    'access_type' => 'SUBSCRIPTION',
-                    'reason' => 'You have an active subscription',
-                    'code' => 'ACCESS_GRANTED',
-                    'subscription_expires_at' => $user->renewal_date?->toIso8601String(),
+                    'subscription_expires_at' => $subscriptionEntitlement['expires_at'],
                     'http_status' => 200,
                 ];
             }
@@ -232,6 +220,8 @@ class MediaAccessService
                     'code' => 'PAYMENT_PENDING',
                     'pending_payment' => true,
                     'transaction_ref' => $pendingSubscription->transaction_ref,
+                    'payment_state' => app(PaymentLifecycleService::class)->effectiveLocalStatus($pendingSubscription),
+                    'can_retry' => false,
                     'requires_subscription' => true,
                     'http_status' => 403,
                 ], $pricing);
@@ -297,7 +287,7 @@ class MediaAccessService
             $canRent && $canBuy => 'ENTITLEMENT_REQUIRED',
             $canRent => 'RENTAL_REQUIRED',
             $canBuy => 'PURCHASE_REQUIRED',
-            default => 'ACCESS_DENIED',
+            default => 'ENTITLEMENT_CONFIGURATION_ERROR',
         };
 
         return array_merge([
@@ -309,7 +299,32 @@ class MediaAccessService
             'code' => $code,
             'requires_payment' => $canRent || $canBuy,
             'http_status' => 403,
-            ], $pricing);
+        ], $pricing);
+    }
+
+    /**
+     * Resolve the subscription source used by the authoritative access
+     * evaluator. Card snapshots consume this metadata only; they never become
+     * a replacement for server-side playback authorization.
+     *
+     * A null plan ID deliberately means this is a valid legacy/manual grant
+     * which cannot satisfy a title with an explicit modern plan mapping.
+     *
+     * @return array{source: 'MODERN'|'LEGACY'|'MANUAL', plan_id: ?int, expires_at: ?string}|null
+     */
+    public function subscriptionEntitlement(User $user): ?array
+    {
+        $resolved = app(SubscriptionEntitlementService::class)->resolve($user);
+        if (! $resolved['has_active_subscription']) {
+            return null;
+        }
+        return [
+            'source' => $resolved['entitlement_source'],
+            'plan_id' => $resolved['plan_id'],
+            'expires_at' => $resolved['expires_at'],
+            'started_at' => $resolved['started_at'],
+            'is_shared' => $resolved['is_shared'],
+        ];
     }
 
     private function partnerMovieOfferResult(array $offer, array $pricing): array
@@ -323,5 +338,119 @@ class MediaAccessService
             'partner_benefit_offer' => $offer,
             'http_status' => 403,
         ], $pricing);
+    }
+
+    /**
+     * A creator setting is the only intentional content-to-plan mapping. A
+     * title without one remains available to every valid subscription, which
+     * preserves the platform catalogue's historic subscription behaviour.
+     *
+     * @return list<int>
+     */
+    private function configuredSubscriptionPlanIds(Movie|TVShow $media): array
+    {
+        $media->loadMissing('monetizationSetting');
+        $setting = $media->getRelation('monetizationSetting');
+
+        if (! $setting || ! $setting->subscription_enabled || $setting->status !== 'approved') {
+            return [];
+        }
+
+        return array_values(array_unique(array_map(
+            'intval',
+            is_array($setting->subscription_plan_ids) ? $setting->subscription_plan_ids : [],
+        )));
+    }
+
+    private function configurationError(Movie|TVShow $media): ?string
+    {
+        if ((bool) $media->is_free && (bool) $media->is_premium) {
+            return 'This title is marked as both free and subscription-only.';
+        }
+
+        $media->loadMissing('monetizationSetting');
+        $setting = $media->getRelation('monetizationSetting');
+        if (! $setting) {
+            return null;
+        }
+
+        if ((bool) $media->is_premium && ! $setting->subscription_enabled) {
+            return 'This title is marked subscription-only, but its subscription entitlement is disabled.';
+        }
+
+        if (! (bool) $media->is_premium || ! $setting->subscription_enabled) {
+            return null;
+        }
+
+        if ($setting->status !== 'approved') {
+            return 'This title’s subscription entitlement has not been approved.';
+        }
+
+        $planIds = is_array($setting->subscription_plan_ids) ? $setting->subscription_plan_ids : [];
+        if ($planIds === [] || count(array_filter($planIds, fn ($id) => filter_var($id, FILTER_VALIDATE_INT) !== false && (int) $id > 0)) !== count($planIds)) {
+            return 'This title’s subscription plan eligibility is incomplete.';
+        }
+
+        $uniquePlanIds = array_values(array_unique(array_map('intval', $planIds)));
+        if (SubscriptionPlan::query()->whereIn('id', $uniquePlanIds)->count() !== count($uniquePlanIds)) {
+            return 'This title references a subscription plan that no longer exists.';
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $pricing
+     * @return array<string, mixed>
+     */
+    private function configurationDenial(string $reason, array $pricing): array
+    {
+        return array_merge([
+            'has_access' => false,
+            'access_type' => 'CONFIGURATION_ERROR',
+            'reason' => $reason,
+            'code' => 'ENTITLEMENT_CONFIGURATION_ERROR',
+            'http_status' => 409,
+        ], $pricing);
+    }
+
+    /**
+     * @param array<string, mixed> $decision
+     */
+    private function emitDecisionTrace(Movie|TVShow $media, ?User $user, array $decision): void
+    {
+        $subscription = $user ? app(DeviceAccessPolicy::class)->subscription($user) : null;
+        $configuredPlanIds = $this->configuredSubscriptionPlanIds($media);
+        $context = [
+            'user_id' => $user?->id,
+            'device_id' => request()?->header('X-NBX-Device-ID'),
+            'content_type' => $media instanceof Movie ? 'MOVIE' : 'TV_SHOW',
+            'content_id' => $media->id,
+            'is_free' => (bool) $media->is_free,
+            'is_premium' => (bool) $media->is_premium,
+            'subscription_id' => $subscription?->id,
+            'subscription_status' => $subscription?->status,
+            'plan_id' => $subscription?->subscription_plan_id,
+            'subscription_expiry_valid' => $subscription?->isActive(),
+            'configured_plan_ids' => $configuredPlanIds,
+            'plan_eligible' => $configuredPlanIds === []
+                ? null
+                : ($subscription ? in_array((int) $subscription->subscription_plan_id, $configuredPlanIds, true) : false),
+            'purchase_found' => ($decision['access_type'] ?? null) === 'PURCHASED',
+            'rental_found' => ($decision['access_type'] ?? null) === 'RENTED',
+            'decision' => ($decision['has_access'] ?? false) ? 'ALLOW' : 'DENY',
+            'reason' => $decision['code'] ?? 'ACCESS_DENIED',
+        ];
+
+        // Successful entitlement checks happen on playback, browsing, and
+        // download authorization. Per-request traces are useful temporarily,
+        // but must not fill the production log during normal traffic.
+        if ((bool) config('services.media_access.log_decisions', false)) {
+            Log::debug('entitlement.decision', $context);
+        }
+
+        if (($decision['code'] ?? null) === 'ENTITLEMENT_CONFIGURATION_ERROR') {
+            Log::warning('entitlement.configuration_error', $context);
+        }
     }
 }

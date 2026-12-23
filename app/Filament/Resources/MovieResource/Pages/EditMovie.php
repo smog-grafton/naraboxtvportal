@@ -4,6 +4,8 @@ namespace App\Filament\Resources\MovieResource\Pages;
 
 use App\Events\MoviePublished;
 use App\Filament\Resources\MovieResource;
+use App\Filament\Support\TitleEditActions;
+use App\Services\ContentCreation\TitleAccessRules;
 use App\Services\CampaignService;
 use App\Models\PushNotification;
 use App\Services\PushNotificationService;
@@ -22,6 +24,8 @@ use Illuminate\Support\Facades\DB;
 
 class EditMovie extends EditRecord
 {
+    use \App\Filament\Concerns\NormalizesArtwork;
+
     protected static string $resource = MovieResource::class;
 
     protected function getHeaderActions(): array
@@ -44,6 +48,13 @@ class EditMovie extends EditRecord
                 ->action(function (array $data) {
                     $this->importTmdbData($data['tmdb_id']);
                 }),
+            \App\Filament\Support\TitleLogoActions::editPageAction(fn () => $this->record),
+            TitleEditActions::retryEnrichment(fn () => $this->record),
+            TitleEditActions::saveAsTemplate(
+                'movie',
+                fn (): ?int => $this->record->vj_id ? (int) $this->record->vj_id : null,
+                fn (): array => TitleEditActions::settingsFromTitle($this->record, (array) $this->data, 'movie'),
+            ),
             Actions\ViewAction::make(),
             Actions\DeleteAction::make(),
         ];
@@ -51,7 +62,21 @@ class EditMovie extends EditRecord
 
     protected function mutateFormDataBeforeSave(array $data): array
     {
-        if (($this->record->submission_origin ?? 'administrator') === 'administrator'
+        $data = $this->normalizeArtwork($data);
+        $data = TitleAccessRules::enforce($data);
+
+        if (\App\Services\ContentAutoActivationService::managesInitialPublication($this->record)) {
+            $data['publication_status'] = ($data['keep_publication_intent'] ?? false)
+                && ($data['content_status'] ?? '') === 'published' ? 'awaiting_source' : 'held';
+            if ($data['publication_status'] === 'awaiting_source' && $this->record->editorial_status === 'not_submitted') {
+                $data['editorial_status'] = 'approved';
+            }
+            unset($data['keep_publication_intent']);
+            $data['is_active'] = false;
+            return $data;
+        }
+
+        if (($data['is_active'] ?? false) && ($this->record->submission_origin ?? 'administrator') === 'administrator'
             && ($data['content_status'] ?? $this->record->content_status) === 'published') {
             $data['submission_origin'] = 'administrator';
             $data['publication_status'] = 'published';
@@ -65,6 +90,9 @@ class EditMovie extends EditRecord
 
     protected function afterSave(): void
     {
+        // Saving fills a missing logo, poster/backdrop copy and trailer from TMDB (after the response).
+        \App\Jobs\ImportTitleArtwork::schedule($this->record);
+        app(\App\Services\ContentAutoActivationService::class)->intentChanged($this->record);
         $movie = $this->record;
         $formState = $this->form->getState();
 
@@ -87,8 +115,8 @@ class EditMovie extends EditRecord
             PushNotificationService::send($notification);
         }
 
-        if ($movie->is_active && ($movie->content_status ?? 'published') === 'published') {
-            event(new MoviePublished($movie));
+        if ($movie->wasChanged('published_at') && $movie->is_active && ($movie->content_status ?? 'published') === 'published') {
+            DB::afterCommit(fn () => event(new MoviePublished($movie)));
         }
 
         if (!empty($formState['send_email_on_save']) && $movie->is_active && ($movie->content_status ?? 'published') === 'published') {
@@ -293,6 +321,9 @@ class EditMovie extends EditRecord
                     $movie->update(['collection_id' => $collection->id]);
                 }
             });
+
+            // Title logo, stored with the other artwork (fill-only).
+            app(\App\Services\Catalog\TitleLogoImporter::class)->import($movie->fresh());
 
             Notification::make()
                 ->success()

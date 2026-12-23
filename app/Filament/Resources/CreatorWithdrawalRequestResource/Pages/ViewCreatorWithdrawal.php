@@ -27,8 +27,9 @@ class ViewCreatorWithdrawal extends ViewRecord
             CreatorWithdrawalRequest::STATUS_UNDER_REVIEW,
         ])) {
             $actions[] = Actions\Action::make('approve')
-                ->label('Approve')
+                ->label('Approve & Pay')
                 ->color('success')
+                ->requiresConfirmation()
                 ->action(fn () => $this->approve());
         }
 
@@ -65,9 +66,15 @@ class ViewCreatorWithdrawal extends ViewRecord
                 Section::make('Withdrawal Details')
                     ->schema([
                         TextEntry::make('user.name')->label('Creator'),
+                        TextEntry::make('beneficiary_type')->label('Beneficiary type')->badge(),
                         TextEntry::make('amount')->label('Amount')->money('UGX'),
+                        TextEntry::make('fee_rate_bps')->label('Fee')->formatStateUsing(fn ($state) => number_format(((int) ($state ?? 0)) / 100, 2).'%'),
+                        TextEntry::make('fee_amount_minor')->label('Fee amount')->money('UGX', divideBy: 1),
+                        TextEntry::make('net_amount_minor')->label('Net payout')->money('UGX', divideBy: 1),
                         TextEntry::make('status')->badge(),
                         TextEntry::make('reference')->label('Reference'),
+                        TextEntry::make('external_id')->label('External ID')->copyable(),
+                        TextEntry::make('gateway_reference')->label('ioTec transaction ID')->copyable(),
                         TextEntry::make('requested_at')->dateTime()->label('Requested At'),
                         TextEntry::make('processed_at')->dateTime()->label('Processed At'),
                         TextEntry::make('failure_reason')->label('Failure Reason')->visible(fn ($record) => !empty($record->failure_reason)),
@@ -91,8 +98,8 @@ class ViewCreatorWithdrawal extends ViewRecord
 
     private function approve(): void
     {
-        app(WithdrawalService::class)->approve($this->record, auth()->user());
-        Notification::make()->title('Withdrawal approved.')->success()->send();
+        app(WithdrawalService::class)->approveAndPay($this->record, auth()->user());
+        Notification::make()->title('Withdrawal approved; payout processing started.')->success()->send();
         $this->record->refresh();
     }
 

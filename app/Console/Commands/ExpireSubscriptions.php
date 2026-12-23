@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Subscription;
 use Illuminate\Console\Command;
 use Carbon\Carbon;
+use App\Services\SubscriptionEntitlementService;
 
 class ExpireSubscriptions extends Command
 {
@@ -25,10 +26,14 @@ class ExpireSubscriptions extends Command
     /**
      * Execute the console command.
      */
-    public function handle()
+    public function handle(SubscriptionEntitlementService $entitlements)
     {
         $now = Carbon::now();
         $totalExpired = 0;
+        $activated = $entitlements->activateDueScheduled();
+        if ($activated > 0) {
+            $this->info("Activated {$activated} scheduled subscription(s).");
+        }
         
         // Find all active subscriptions that have expired (case-insensitive)
         // Status can be 'active', 'ACTIVE', etc.
@@ -49,7 +54,7 @@ class ExpireSubscriptions extends Command
         // Also check user_subscriptions table if it exists
         if (\Schema::hasTable('user_subscriptions')) {
             $expiredUserSubs = \DB::table('user_subscriptions')
-                ->whereRaw("UPPER(status) = 'ACTIVE'")
+                ->whereIn('status', ['ACTIVE', 'SCHEDULED'])
                 ->where('expires_at', '<', $now)
                 ->update([
                     'status' => 'EXPIRED',

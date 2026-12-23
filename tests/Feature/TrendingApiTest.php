@@ -45,14 +45,14 @@ class TrendingApiTest extends TestCase
             ->assertJsonPath('meta.timezone', 'Africa/Kampala');
     }
 
-    public function test_now_is_a_rolling_six_hour_window_and_ignores_short_sessions(): void
+    public function test_now_is_a_rolling_24_hour_window_and_ignores_short_sessions(): void
     {
         $recent = Movie::factory()->create(['views_count' => 0]);
         $old = Movie::factory()->create(['views_count' => 100]);
         $short = Movie::factory()->create(['views_count' => 50]);
 
         $this->createPlaybackSession($recent->id, 'MOVIE', 120, now()->subHours(2));
-        $this->createPlaybackSession($old->id, 'MOVIE', 1200, now()->subHours(7));
+        $this->createPlaybackSession($old->id, 'MOVIE', 1200, now()->subHours(25));
         $this->createPlaybackSession($short->id, 'MOVIE', 10, now()->subMinutes(10));
 
         $response = $this->getJson('/api/v1/trending?type=movie&period=now&limit=3')

@@ -89,21 +89,21 @@ class PlatformVersionPolicyResource extends Resource
 
     public static function canViewAny(): bool
     {
-        return auth()->user()?->isAdmin() === true;
+        return parent::canViewAny();
     }
 
     public static function canCreate(): bool
     {
-        return auth()->user()?->isAdmin() === true;
+        return parent::canCreate();
     }
 
     public static function canEdit($record): bool
     {
-        return auth()->user()?->isAdmin() === true;
+        return parent::canEdit($record);
     }
 
     public static function canDelete($record): bool
     {
-        return auth()->user()?->isAdmin() === true;
+        return parent::canDelete($record);
     }
 }

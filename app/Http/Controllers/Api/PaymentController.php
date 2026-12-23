@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\ReconcilePaymentTransaction;
 use App\Models\Movie;
 use App\Models\Payment;
 use App\Models\PaymentGateway;
@@ -10,6 +11,7 @@ use App\Models\PaymentTransaction;
 use App\Models\SubscriptionPlan;
 use App\Models\TVShow;
 use App\Services\PaymentApprovalService;
+use App\Services\PaymentLifecycleService;
 use App\Services\PendingPaymentResolverService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -25,7 +27,36 @@ class PaymentController extends Controller
 {
     public function __construct(
         private readonly PendingPaymentResolverService $pendingPaymentResolver,
+        private readonly PaymentLifecycleService $paymentLifecycle,
     ) {}
+
+    /**
+     * Normalized, customer-owned payment status. It performs one locked provider check
+     * when due and queues progressive follow-up; it never trusts client callback data.
+     */
+    public function status(string $transactionRef)
+    {
+        $user = Auth::user();
+        if (! $user) {
+            return response()->json(['error' => 'Unauthorized'], 401);
+        }
+
+        $transaction = PaymentTransaction::query()
+            ->where('user_id', $user->id)
+            ->where('transaction_ref', $transactionRef)
+            ->with('paymentGateway')
+            ->first();
+        if (! $transaction) {
+            return response()->json(['error' => 'Transaction not found'], 404);
+        }
+
+        if ($transaction->paymentGateway?->slug === 'iotec' && $this->paymentLifecycle->shouldPoll($transaction)) {
+            ReconcilePaymentTransaction::dispatchSync($transaction->id);
+            $transaction->refresh();
+        }
+
+        return response()->json($this->paymentLifecycle->clientStatus($transaction));
+    }
 
     /**
      * Get all active payment gateways
@@ -60,12 +91,8 @@ class PaymentController extends Controller
             ->map(function ($gateway) {
                 $logoUrl = null;
                 if (! empty($gateway->logo_path)) {
-                    $path = $gateway->logo_path;
-                    if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                        $logoUrl = $path;
-                    } else {
-                        $logoUrl = url(Storage::url($path));
-                    }
+                    $logoUrl = app(\App\Services\Storage\LaravelAssetUrlResolver::class)
+                        ->publicUrl($gateway->logo_path);
                 }
 
                 return [
@@ -234,7 +261,7 @@ class PaymentController extends Controller
      * or PDF. Admins then review and approve/reject in the back office.
      *
      * This endpoint:
-     * - Stores the file under `storage/app/public/payment-proofs`
+     * - Stores the file in the configured private object-storage target
      * - Creates a `payments` row with status `PENDING`
      *
      * @authenticated
@@ -277,7 +304,7 @@ class PaymentController extends Controller
         }
 
         // Store proof file
-        $proofPath = $request->file('proof')->store('payment-proofs', 'public');
+        $proofPath = $request->file('proof')->store('payment-proofs', 'private');
 
         // Create payment record
         $payment = Payment::create([

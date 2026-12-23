@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Movie;
 use App\Models\TVShow;
+use App\Services\EntitlementSnapshotService;
 use App\Services\MediaAccessService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -18,7 +19,22 @@ class AccessController extends Controller
 {
     public function __construct(
         private readonly MediaAccessService $mediaAccess,
+        private readonly EntitlementSnapshotService $entitlements,
     ) {}
+
+    /**
+     * Private, account-wide entitlement snapshot for catalogue presentation.
+     *
+     * Clients reuse this compact data across rails, search, and grids instead
+     * of performing a separate access decision for every card. It is never an
+     * authorization grant: playback and downloads still use MediaAccessService.
+     */
+    public function entitlements(Request $request)
+    {
+        return response()->json($this->entitlements->for($request->user()))
+            ->header('Cache-Control', 'private, no-store')
+            ->header('Vary', 'Authorization, X-NaraBox-Platform');
+    }
 
     /**
      * Check if user has access to a movie or TV show
@@ -88,8 +104,8 @@ class AccessController extends Controller
 
         // Get the media item
         $media = $mediaType === 'MOVIE'
-            ? Movie::find($mediaId)
-            : TVShow::find($mediaId);
+            ? Movie::query()->visibleOnCurrentPlatform()->find($mediaId)
+            : TVShow::query()->visibleOnCurrentPlatform()->find($mediaId);
 
         if (! $media) {
             return response()->json(['error' => 'Media not found'], 404);
@@ -105,6 +121,12 @@ class AccessController extends Controller
         // as a failed request and display "Sign in again". The player/download
         // endpoints remain authoritative and continue using strict HTTP status
         // codes when an attempted protected action is denied.
-        return response()->json($result);
+        // This decision varies by authenticated account and can change the
+        // moment a payment, renewal, rental, or pairing action completes.
+        // Explicitly prevent browsers, proxies, and CDNs from sharing a deny
+        // (or allow) response between viewers.
+        return response()->json($result)
+            ->header('Cache-Control', 'private, no-store')
+            ->header('Vary', 'Authorization, X-NaraBox-Platform');
     }
 }

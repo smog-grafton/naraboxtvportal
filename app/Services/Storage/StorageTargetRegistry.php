@@ -2,6 +2,8 @@
 
 namespace App\Services\Storage;
 
+use App\Models\ManagedStorageTarget;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
 /**
@@ -33,6 +35,23 @@ class StorageTargetRegistry
             $this->targets[$key] = StorageTarget::fromConfig($key, $targetConfig);
         }
 
+        // Static Contabo/R2 targets remain environment-backed, while this
+        // database layer lets an administrator add another S3-compatible
+        // bucket without a code or schema deployment. A managed key cannot
+        // replace an existing configured key.
+        foreach ($this->managedTargets() as $target) {
+            if (isset($this->targets[$target->key])) {
+                continue;
+            }
+
+            config(['filesystems.disks.'.$target->diskName() => $target->diskConfig()]);
+            // Do not forcibly evict an already-resolved adapter here. In the
+            // normal PHP-FPM lifecycle this config is rebuilt per request;
+            // retaining the adapter also avoids interrupting an in-flight
+            // migration/upload when the registry is consulted again.
+            $this->targets[$target->key] = StorageTarget::fromConfig($target->key, $target->targetConfig());
+        }
+
         return $this->targets;
     }
 
@@ -41,9 +60,10 @@ class StorageTargetRegistry
      * config('services.contabo_object_storage.*') LIVE on every call (never
      * cached), so runtime config mutations (tests, admin tooling) took
      * effect immediately. Preserve that: prefer the live legacy config over
-     * the CONTABO_NBX_* value, UNLESS an operator explicitly set a distinct
-     * CONTABO_NBX_* env var (checked via env(), which — unlike config() —
-     * is not mutated at runtime, so this only fires for real operator intent).
+     * the CONTABO_NBX_* value only when that field was not configured. The
+     * decision is captured in config/storage_targets.php while configuration
+     * is built, rather than consulting env() at request time; this remains
+     * correct under `php artisan config:cache`.
      */
     private function withLiveLegacyOverrides(array $targetConfig): array
     {
@@ -55,19 +75,20 @@ class StorageTargetRegistry
         // overrides (used in tests) unpredictably win or lose depending on
         // which config key happened to be touched last.
         $fields = [
-            'disk' => ['env' => 'CONTABO_NBX_DISK', 'legacy' => 'services.contabo_object_storage.disk'],
-            'bucket' => ['env' => 'CONTABO_NBX_BUCKET', 'legacy' => 'services.contabo_object_storage.bucket'],
-            'endpoint' => ['env' => 'CONTABO_NBX_ENDPOINT', 'legacy' => 'services.contabo_object_storage.endpoint'],
-            'public_url' => ['env' => 'CONTABO_NBX_PUBLIC_URL', 'legacy' => 'services.contabo_object_storage.public_url'],
-            'path_prefix' => ['env' => 'CONTABO_NBX_PATH_PREFIX', 'legacy' => 'services.contabo_object_storage.path_prefix'],
+            'disk' => 'services.contabo_object_storage.disk',
+            'bucket' => 'services.contabo_object_storage.bucket',
+            'endpoint' => 'services.contabo_object_storage.endpoint',
+            'public_url' => 'services.contabo_object_storage.public_url',
+            'path_prefix' => 'services.contabo_object_storage.path_prefix',
         ];
+        $runtimeOverrides = (array) ($targetConfig['legacy_runtime_overrides'] ?? []);
 
         foreach ($fields as $field => $source) {
-            if (env($source['env']) !== null) {
+            if (! ($runtimeOverrides[$field] ?? false)) {
                 continue;
             }
 
-            $liveValue = config($source['legacy']);
+            $liveValue = config($source);
             if ($liveValue !== null && $liveValue !== '') {
                 $targetConfig[$field] = $liveValue;
             }
@@ -140,8 +161,48 @@ class StorageTargetRegistry
         return $options;
     }
 
+    /**
+     * Labels designed for operational forms where the operator needs to see
+     * the actual provider and bucket, not an opaque Laravel disk alias.
+     * Disabled/read-only targets stay visible so a missing configuration is
+     * diagnosable rather than disappearing from a select field.
+     *
+     * @return array<string, string>
+     */
+    public function migrationSelectOptions(): array
+    {
+        $options = [];
+
+        foreach ($this->all() as $target) {
+            $disk = (array) config('filesystems.disks.'.$target->disk, []);
+            $hasCredentials = filled($disk['key'] ?? null) && filled($disk['secret'] ?? null);
+            $state = ! $target->enabled
+                ? 'disabled'
+                : (! $target->writable ? 'read-only' : ($hasCredentials ? 'ready' : 'credentials missing'));
+            $options[$target->key] = "{$target->label} · {$target->provider} · {$target->bucket} · {$state}";
+        }
+
+        return $options;
+    }
+
     public function disk(StorageTarget $target)
     {
         return Storage::disk($target->disk);
+    }
+
+    /** @return array<int, ManagedStorageTarget> */
+    private function managedTargets(): array
+    {
+        try {
+            if (! Schema::hasTable('managed_storage_targets')) {
+                return [];
+            }
+
+            return ManagedStorageTarget::query()->orderBy('priority', 'desc')->orderBy('key')->get()->all();
+        } catch (\Throwable) {
+            // A temporary database outage must not make the environment-based
+            // Contabo/R2 targets disappear from media forms.
+            return [];
+        }
     }
 }

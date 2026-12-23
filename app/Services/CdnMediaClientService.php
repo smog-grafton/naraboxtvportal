@@ -70,13 +70,22 @@ class CdnMediaClientService
             return [
                 'ok' => false,
                 'status_code' => 422,
-                'error' => 'Selected local upload file does not exist in storage.',
+                'error' => 'Selected object-storage upload file does not exist.',
                 'data' => null,
                 'body' => null,
             ];
         }
 
-        $absolutePath = Storage::disk($disk)->path($path);
+        $fileHandle = Storage::disk($disk)->readStream($path);
+        if (! is_resource($fileHandle)) {
+            return [
+                'ok' => false,
+                'status_code' => 500,
+                'error' => 'Selected object-storage upload file could not be streamed.',
+                'data' => null,
+                'body' => null,
+            ];
+        }
         $filename = basename($path);
         $payload = [
             'title' => $title,
@@ -85,10 +94,14 @@ class CdnMediaClientService
             'description' => $description,
         ];
 
-        /** @var Response $response */
-        $response = $this->client()
-            ->attach('file', fopen($absolutePath, 'rb'), $filename)
-            ->post('/api/v1/media/upload', $payload);
+        try {
+            /** @var Response $response */
+            $response = $this->client()
+                ->attach('file', $fileHandle, $filename)
+                ->post('/api/v1/media/upload', $payload);
+        } finally {
+            fclose($fileHandle);
+        }
 
         return $this->normalizeResponse($response);
     }
@@ -96,7 +109,7 @@ class CdnMediaClientService
     public function getAsset(string $assetId): array
     {
         /** @var Response $response */
-        $response = $this->client()->get('/api/v1/media/' . $assetId);
+        $response = $this->client()->get('/api/v1/media/'.$assetId);
 
         return $this->normalizeResponse($response);
     }
@@ -104,7 +117,7 @@ class CdnMediaClientService
     public function getSource(int $sourceId): array
     {
         /** @var Response $response */
-        $response = $this->client()->get('/api/v1/media/sources/' . $sourceId);
+        $response = $this->client()->get('/api/v1/media/sources/'.$sourceId);
 
         return $this->normalizeResponse($response);
     }
@@ -154,7 +167,7 @@ class CdnMediaClientService
 
         try {
             /** @var Response $response */
-            $response = $this->client(3, 8, 0, 0)->get('/api/v1/media/' . $assetId . '/playback');
+            $response = $this->client(3, 8, 0, 0)->get('/api/v1/media/'.$assetId.'/playback');
         } catch (\Throwable $exception) {
             return [
                 'ok' => false,
@@ -178,7 +191,7 @@ class CdnMediaClientService
         try {
             /** @var Response $response */
             $response = $this->client(3, 15, 0, 0)
-                ->post('/api/v1/media/sources/' . $sourceId . '/optimize', $payload);
+                ->post('/api/v1/media/sources/'.$sourceId.'/optimize', $payload);
         } catch (\Throwable $exception) {
             return [
                 'ok' => false,
@@ -302,8 +315,7 @@ class CdnMediaClientService
         ?int $timeout = null,
         ?int $retryTimes = null,
         ?int $retrySleepMs = null
-    ): PendingRequest
-    {
+    ): PendingRequest {
         $baseUrl = rtrim((string) config('services.cdn.base_url', ''), '/');
         $token = (string) config('services.cdn.api_token', '');
         $retryTimes = max(0, $retryTimes ?? (int) config('services.cdn.retry_times', 2));
@@ -365,7 +377,7 @@ class CdnMediaClientService
         }
 
         if (! str_contains($trimmed, '://')) {
-            $trimmed = 'http://' . $trimmed;
+            $trimmed = 'http://'.$trimmed;
         }
 
         $parts = parse_url($trimmed);
@@ -375,8 +387,8 @@ class CdnMediaClientService
 
         $scheme = strtolower((string) ($parts['scheme'] ?? 'http'));
         $host = strtolower((string) $parts['host']);
-        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+        $port = isset($parts['port']) ? ':'.$parts['port'] : '';
 
-        return $scheme . '://' . $host . $port;
+        return $scheme.'://'.$host.$port;
     }
 }

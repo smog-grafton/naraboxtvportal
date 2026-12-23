@@ -33,6 +33,20 @@ class FinancialSetting extends Model
         'qualified_watch_seconds',
         'max_qualified_plays_per_day',
         'creator_upload_settings',
+        'partner_withdrawal_fee_bps',
+        'creator_withdrawal_fee_bps',
+        'partner_min_withdrawal_minor',
+        'creator_min_withdrawal_minor',
+        'partner_max_withdrawal_minor',
+        'creator_max_withdrawal_minor',
+        'partner_withdrawals_enabled',
+        'creator_withdrawals_enabled',
+        'withdrawal_cooldown_minutes',
+        'maximum_pending_withdrawals',
+        'partner_commission_scope',
+        'partner_first_payment_from',
+        'partner_inactive_after_days',
+        'partner_inactive_rate_bps',
     ];
 
     protected function casts(): array
@@ -49,7 +63,52 @@ class FinancialSetting extends Model
             'manual_approval_required' => 'boolean',
             'allowed_payout_methods' => 'array',
             'creator_upload_settings' => 'array',
+            'partner_withdrawals_enabled' => 'boolean',
+            'creator_withdrawals_enabled' => 'boolean',
+            'partner_withdrawal_fee_bps' => 'integer',
+            'creator_withdrawal_fee_bps' => 'integer',
+            'partner_min_withdrawal_minor' => 'integer',
+            'creator_min_withdrawal_minor' => 'integer',
+            'partner_max_withdrawal_minor' => 'integer',
+            'creator_max_withdrawal_minor' => 'integer',
+            'withdrawal_cooldown_minutes' => 'integer',
+            'maximum_pending_withdrawals' => 'integer',
+            'partner_first_payment_from' => 'datetime',
+            'partner_inactive_after_days' => 'integer',
+            'partner_inactive_rate_bps' => 'integer',
         ];
+    }
+
+    public function withdrawalFeeBps(string $beneficiaryType): int
+    {
+        return max(0, min(10000, (int) ($beneficiaryType === 'partner'
+            ? ($this->partner_withdrawal_fee_bps ?? 1000)
+            : ($this->creator_withdrawal_fee_bps ?? 1000))));
+    }
+
+    public function withdrawalMinimumMinor(string $beneficiaryType): int
+    {
+        $fallback = (int) ($this->min_withdrawal_minor ?? \App\Services\MoneyService::toMinor((string) $this->min_withdrawal_amount));
+
+        return max(0, (int) ($beneficiaryType === 'partner'
+            ? ($this->partner_min_withdrawal_minor ?? $fallback)
+            : ($this->creator_min_withdrawal_minor ?? $fallback)));
+    }
+
+    public function withdrawalMaximumMinor(string $beneficiaryType): ?int
+    {
+        $value = $beneficiaryType === 'partner'
+            ? $this->partner_max_withdrawal_minor
+            : $this->creator_max_withdrawal_minor;
+
+        return $value !== null ? max(0, (int) $value) : null;
+    }
+
+    public function withdrawalsEnabledFor(string $beneficiaryType): bool
+    {
+        return (bool) ($beneficiaryType === 'partner'
+            ? ($this->partner_withdrawals_enabled ?? true)
+            : ($this->creator_withdrawals_enabled ?? true));
     }
 
     /**

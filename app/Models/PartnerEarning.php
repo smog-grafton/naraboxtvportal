@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class PartnerEarning extends Model
 {
     protected $fillable = [
-        'partner_id', 'user_id', 'transaction_id', 'campaign_id', 'creator_id',
+        'partner_id', 'user_id', 'viewer_user_id', 'transaction_id', 'campaign_id', 'creator_id',
         'gross_amount', 'commissionable_amount', 'creator_amount',
         'platform_share_before_partner', 'partner_rate', 'partner_amount',
         'platform_final_amount', 'gross_amount_minor', 'commissionable_amount_minor',
@@ -57,6 +57,11 @@ class PartnerEarning extends Model
     public function transaction(): BelongsTo
     {
         return $this->belongsTo(PaymentTransaction::class, 'transaction_id');
+    }
+
+    public function viewer(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'viewer_user_id');
     }
 
     public function campaign(): BelongsTo

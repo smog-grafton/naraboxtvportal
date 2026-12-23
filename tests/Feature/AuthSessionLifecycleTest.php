@@ -57,9 +57,19 @@ class AuthSessionLifecycleTest extends TestCase
             ->assertJsonPath('code', 'SESSION_REAUTH_REQUIRED');
     }
 
+    public function test_refresh_sessions_can_be_configured_for_durable_paired_devices(): void
+    {
+        config(['sanctum.refresh_token_expiration' => 259200]);
+        $session = app(AuthSessionService::class)->issue(User::factory()->create(), 'tv');
+
+        $expiresAt = \Illuminate\Support\Carbon::parse($session['refresh_token_expires_at']);
+        $this->assertTrue($expiresAt->between(now()->addDays(179), now()->addDays(181)));
+    }
+
     public function test_password_change_requires_the_current_password_and_revokes_every_device(): void
     {
-        $user = User::factory()->create(['password' => Hash::make('Old-password-1')]);
+        // A chosen password (Google-only accounts may set one without it).
+        $user = User::factory()->create(['password' => Hash::make('Old-password-1'), 'password_set_at' => now()]);
         $currentDevice = app(AuthSessionService::class)->issue($user, 'app');
         app(AuthSessionService::class)->issue($user, 'web');
         $headers = [

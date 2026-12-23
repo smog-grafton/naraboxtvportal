@@ -81,6 +81,29 @@ class StorageTargetSelectionTest extends TestCase
         $this->assertSame('contabo_nb_nbx', $registry->normalizeStoredKey('contabo_nb_nbx'));
     }
 
+    public function test_explicit_primary_identity_is_not_overwritten_after_configuration_is_cached(): void
+    {
+        config([
+            'storage_targets.targets.contabo_nbx.legacy_runtime_overrides' => [
+                'disk' => false,
+                'bucket' => false,
+                'endpoint' => false,
+                'public_url' => false,
+                'path_prefix' => false,
+            ],
+            'services.contabo_object_storage.disk' => 'contabo',
+            'services.contabo_object_storage.bucket' => 'different-bucket',
+            'services.contabo_object_storage.endpoint' => 'https://different.example',
+            'services.contabo_object_storage.public_url' => 'https://different.example/different-bucket',
+        ]);
+
+        $target = app(StorageTargetRegistry::class)->legacyTarget();
+
+        $this->assertSame('contabo_nbx', $target->disk);
+        $this->assertSame('nbx', $target->bucket);
+        $this->assertSame('https://usc1.contabostorage.com/tenant:nbx', $target->publicUrl);
+    }
+
     public function test_explicit_contabo_nbx_resolves_to_nbx_bucket(): void
     {
         $selector = app(AutomaticStorageSelector::class);

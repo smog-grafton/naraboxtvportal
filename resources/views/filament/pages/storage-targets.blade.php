@@ -62,7 +62,7 @@
             <ul class="list-disc space-y-1 pl-5 text-sm text-gray-700 dark:text-gray-200">
                 <li>Contabo does not expose a bucket quota API, so usage is a configured/incrementally-tracked estimate, not a live reading. Refresh with <code>php artisan storage-targets:recalculate-usage</code>.</li>
                 <li>Automatic selection prefers the highest-priority target with safe capacity remaining under its configured reserve.</li>
-                <li>Adding another target only requires new env vars and a config entry — no schema change.</li>
+                <li>Configured Contabo/R2 targets load from the deployment environment. Add a future S3-compatible target in <strong>Object Storage Targets</strong>; its encrypted write credentials and public URL are registered immediately, with no media-table schema change.</li>
             </ul>
         </x-filament::section>
     </div>

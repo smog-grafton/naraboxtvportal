@@ -12,6 +12,7 @@ class PartnerCampaign extends Model
     protected $fillable = [
         'partner_id', 'name', 'slug', 'referral_code', 'commission_bps',
         'status', 'starts_at', 'ends_at', 'metadata',
+        'commission_approved_at', 'commission_approved_by',
     ];
 
     protected function casts(): array
@@ -21,6 +22,7 @@ class PartnerCampaign extends Model
             'starts_at' => 'datetime',
             'ends_at' => 'datetime',
             'metadata' => 'array',
+            'commission_approved_at' => 'datetime',
         ];
     }
 
@@ -37,6 +39,12 @@ class PartnerCampaign extends Model
     public function referralEvents(): HasMany
     {
         return $this->hasMany(PartnerReferralEvent::class, 'campaign_id');
+    }
+
+    /** Only an admin can give a campaign its own rate. */
+    public function hasApprovedRate(): bool
+    {
+        return $this->commission_bps !== null && $this->commission_approved_at !== null;
     }
 
     public function isActiveAt(?\DateTimeInterface $at = null): bool

@@ -31,6 +31,7 @@ class CdnFetchAndPushJob implements ShouldQueue
         public ?string $mimeType = null,
         public ?int $sizeBytes = null
     ) {
+        $this->onQueue('cdn-proxy');
     }
 
     public function handle(CdnMediaClientService $cdnMediaClientService): void
@@ -133,4 +134,3 @@ class CdnFetchAndPushJob implements ShouldQueue
         return $clean !== '' ? $clean : null;
     }
 }
-

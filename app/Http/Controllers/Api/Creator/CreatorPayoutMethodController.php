@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Creator;
 
 use App\Models\CreatorPayoutMethod;
+use App\Services\IoTeCService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -46,6 +47,18 @@ class CreatorPayoutMethodController extends CreatorBaseController
 
         $validated['user_id'] = $user->id;
         $validated['is_default'] = $request->boolean('is_default', false);
+
+        if ($validated['method_type'] === 'mobile_money') {
+            $phone = (string) ($validated['phone_number'] ?? '');
+            if (! IoTeCService::validatePhone($phone)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'phone_number' => ['Enter a valid Uganda mobile money number.'],
+                ]);
+            }
+            $validated['phone_number'] = IoTeCService::normalizePhone($phone);
+            $provider = strtoupper(trim((string) ($validated['provider'] ?? '')));
+            $validated['provider'] = in_array($provider, ['MTN', 'AIRTEL'], true) ? $provider : ($provider !== '' ? $provider : null);
+        }
 
         if ($validated['is_default']) {
             CreatorPayoutMethod::forUser($user->id)->update(['is_default' => false]);
@@ -92,6 +105,17 @@ class CreatorPayoutMethodController extends CreatorBaseController
 
         if (!empty($validated['is_default'])) {
             CreatorPayoutMethod::forUser($user->id)->where('id', '!=', $id)->update(['is_default' => false]);
+        }
+
+        if ($method->method_type === 'mobile_money' && array_key_exists('phone_number', $validated)) {
+            if (! IoTeCService::validatePhone((string) $validated['phone_number'])) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'phone_number' => ['Enter a valid Uganda mobile money number.'],
+                ]);
+            }
+            $validated['phone_number'] = IoTeCService::normalizePhone((string) $validated['phone_number']);
+            $provider = strtoupper(trim((string) ($validated['provider'] ?? $method->provider)));
+            $validated['provider'] = in_array($provider, ['MTN', 'AIRTEL'], true) ? $provider : ($provider !== '' ? $provider : null);
         }
 
         $protected = $method->protected_details ?? [];

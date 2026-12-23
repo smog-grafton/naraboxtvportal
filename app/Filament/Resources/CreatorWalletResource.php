@@ -6,10 +6,12 @@ use App\Filament\Resources\CreatorWalletResource\Pages;
 use App\Filament\Resources\CreatorWalletResource\RelationManagers\EntriesRelationManager;
 use App\Models\CreatorWallet;
 use App\Services\CreatorAuditService;
+use App\Services\CreatorEarningsService;
 use App\Services\CreatorWalletService;
 use Filament\Forms;
 use Filament\Infolists;
 use Filament\Infolists\Infolist;
+use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
@@ -166,20 +168,26 @@ class CreatorWalletResource extends Resource
                             ->minValue(1)
                             ->required(),
                         Forms\Components\Textarea::make('reason')->required(),
+                        Forms\Components\Select::make('category')->options([
+                            'bonus' => 'Bonus',
+                            'correction' => 'Correction',
+                            'commission_correction' => 'Commission correction',
+                            'manual_payment' => 'Manual payment',
+                            'refund' => 'Refund',
+                            'penalty' => 'Penalty',
+                            'other' => 'Other',
+                        ])->required()->default('correction'),
                     ])
                     ->action(function (CreatorWallet $record, array $data): void {
                         $amount = (int) $data['amount_minor'] * ($data['direction'] === 'debit' ? -1 : 1);
-                        $entry = app(CreatorWalletService::class)->post(
+                        $entry = app(CreatorWalletService::class)->adjust(
                             $record->user,
                             $amount,
-                            $data['direction'] === 'debit' ? 'manual_debit' : 'manual_credit',
-                            'available',
-                            'manual-adjustment:'.Str::uuid(),
-                            CreatorWallet::class,
-                            $record->id,
                             $data['reason'],
-                            ['reason' => $data['reason']],
-                            auth()->user()
+                            null,
+                            auth()->user(),
+                            $data['category'],
+                            (string) Str::uuid()
                         );
                         app(CreatorAuditService::class)->record(
                             'creator.wallet_manual_adjustment',
@@ -189,6 +197,22 @@ class CreatorWalletResource extends Resource
                             [],
                             ['amount_minor' => $amount, 'reason' => $data['reason']]
                         );
+                    }),
+                Tables\Actions\Action::make('release_pending_earnings')
+                    ->label('Approve & release pending')
+                    ->icon('heroicon-o-arrow-up-circle')
+                    ->color('success')
+                    ->visible(fn (CreatorWallet $record): bool => static::balance($record, 'pending') > 0)
+                    ->requiresConfirmation()
+                    ->modalHeading('Release pending creator earnings now?')
+                    ->modalDescription('This overrides the normal hold period for eligible pending creator earnings and moves them into Available to withdraw.')
+                    ->action(function (CreatorWallet $record): void {
+                        $result = app(CreatorEarningsService::class)->releasePendingForUser($record->user, auth()->user());
+                        Notification::make()
+                            ->title('Pending creator earnings released')
+                            ->body($result['count'].' earning(s) moved to available: UGX '.number_format($result['amount_minor']))
+                            ->success()
+                            ->send();
                     }),
             ])
             ->bulkActions([]);

@@ -9,17 +9,25 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 // Schedule subscription expiration check to run every hour
-Schedule::command('subscriptions:expire')->hourly();
+Schedule::command('runtime:heartbeat')->everyMinute()->withoutOverlapping();
+Schedule::command('subscriptions:expire')->everyMinute()->withoutOverlapping();
 
 // Reconcile pending ioTec Pay transactions every 10 minutes
-Schedule::command('iotec:reconcile-pending')->everyTenMinutes();
+Schedule::command('iotec:reconcile-pending --limit=250')
+    ->name('iotec:reconcile-pending')
+    ->withoutOverlapping()
+    ->everyMinute();
 
 // Reconcile pending PawaPay deposits every 5 minutes
-Schedule::command('pawapay:reconcile-pending')->everyFiveMinutes();
+Schedule::command('pawapay:reconcile-pending --limit=250')
+    ->name('pawapay:reconcile-pending')
+    ->withoutOverlapping()
+    ->everyFiveMinutes();
 
 // Mark creator earnings available (after hold period) daily
 Schedule::command('creator:mark-earnings-available')->daily();
 Schedule::command('partner:mark-earnings-available')->daily();
+Schedule::command('partner:apply-inactivity-rule')->daily()->withoutOverlapping();
 Schedule::command('creator:reconcile-withdrawals --limit=100')
     ->name('creator:reconcile-withdrawals')
     ->withoutOverlapping()
@@ -45,7 +53,7 @@ Artisan::command('cdn:sync-playback-readiness {--limit=300 : Maximum CDN-backed 
         ->latest('id')
         ->limit($limit * 4)
         ->get(['id', 'sourceable_type', 'sourceable_id'])
-        ->unique(fn (\App\Models\VideoSource $source): string => $source->sourceable_type . ':' . $source->sourceable_id)
+        ->unique(fn (\App\Models\VideoSource $source): string => $source->sourceable_type.':'.$source->sourceable_id)
         ->take($limit);
 
     $checked = 0;
@@ -72,65 +80,75 @@ Artisan::command('cdn:sync-playback-readiness {--limit=300 : Maximum CDN-backed 
     $this->info("Checked {$checked} CDN URL(s) across {$sourceables} sourceable record(s); queued {$queued} CDN optimization request(s).");
 })->purpose('Verify CDN HLS/MP4 readiness and promote ready HLS sources to primary playback');
 
-Schedule::command('cdn:sync-playback-readiness --queue-missing')
-    ->name('cdn:sync-playback-readiness')
-    ->withoutOverlapping()
-    ->everyTenMinutes();
-
-Schedule::command('bunny:sync-stream-sources')
-    ->name('bunny:sync-stream-sources')
-    ->withoutOverlapping()
-    ->everyFiveMinutes();
-
-if ((bool) config('services.nbx_engine.scheduled_sync_enabled', true)) {
-    $minutes = max(1, (int) config('services.nbx_engine.scheduled_sync_every_minutes', 5));
-    Schedule::command('nbx:sync-video-sources --limit=100')
-        ->name('nbx:sync-video-sources')
-        ->withoutOverlapping()
-        ->everyFiveMinutes()
-        ->when(fn (): bool => $minutes <= 5 || now()->minute % $minutes === 0);
-}
+// CDN, Bunny, NBX and Telescope sync run under independent production timers.
 
 if ((bool) config('services.nbx_engine.scheduled_backfill_enabled', false)) {
     $limit = max(1, (int) config('services.nbx_engine.scheduled_backfill_limit', 10));
-    Schedule::command('nbx:backfill-contabo-sources --limit=' . $limit)
+    Schedule::command('nbx:backfill-contabo-sources --limit='.$limit)
         ->name('nbx:backfill-contabo-sources')
         ->withoutOverlapping()
         ->hourly();
 }
 
-if ((bool) config('services.telebot.telescope_scheduled_sync_enabled', true)) {
-    $limit = max(1, (int) config('services.telebot.telescope_scheduled_sync_limit', 100));
-    Schedule::command('telescope:sync-video-sources --limit='.$limit)
-        ->name('telescope:sync-video-sources')
-        ->withoutOverlapping()
+
+// Keep queue processing alive on hosts without systemd/Supervisor. A VPS
+// should set QUEUE_SCHEDULED_FALLBACK_ENABLED=false and run the persistent
+// workers documented in docs/vps-runtime-operations.md instead.
+if ((bool) config('queue.managed_workers.scheduled_fallback_enabled', false)) {
+    // Payment checks are customer-facing and must not queue behind the default
+    // workload on installations that still rely on the scheduler fallback.
+    Schedule::command('queue:work database-payments --queue=critical-payments --timeout=120 --tries=5 --sleep=1 --stop-when-empty')
+        ->name('queue:work:critical-payments')
+        ->withoutOverlapping(10)
+        ->runInBackground()
+        ->everyMinute();
+
+    Schedule::command('queue:work database --queue=contabo-imports --timeout=21600 --tries=1 --sleep=3 --stop-when-empty')
+        ->name('queue:work:contabo-imports')
+        ->withoutOverlapping(480)
+        ->runInBackground()
+        ->everyMinute();
+
+    Schedule::command('queue:work database --queue=default --timeout=3600 --tries=3 --sleep=3 --stop-when-empty')
+        ->name('queue:work:default')
+        ->withoutOverlapping(90)
+        ->runInBackground()
+        ->everyMinute();
+
+    // Keep communication and resync work clear of long-running import jobs.
+    Schedule::command('queue:work database-communications --queue=communications --timeout=120 --tries=3 --sleep=3 --stop-when-empty')
+        ->name('queue:work:communications')
+        ->withoutOverlapping(10)
+        ->runInBackground()
+        ->everyMinute();
+
+    Schedule::command('queue:work database --queue=nbx-resync --timeout=300 --tries=2 --sleep=3 --stop-when-empty')
+        ->name('queue:work:nbx-resync')
+        ->withoutOverlapping(15)
+        ->runInBackground()
+        ->everyMinute();
+
+    // CDN proxy jobs can legitimately stream a source for up to two hours.
+    Schedule::command('queue:work database --queue=cdn-proxy --timeout=7200 --tries=2 --sleep=3 --stop-when-empty')
+        ->name('queue:work:cdn-proxy')
+        ->withoutOverlapping(480)
+        ->runInBackground()
         ->everyMinute();
 }
 
-// Keep contabo imports processing via cron-driven scheduler.
-// This pattern is safe with shared hosting or when Supervisor is unavailable.
-Schedule::command('queue:work database --queue=contabo-imports --timeout=21600 --tries=1 --sleep=3 --stop-when-empty')
-    ->name('queue:work:contabo-imports')
-    ->withoutOverlapping(30)
-    ->runInBackground()
-    ->everyMinute();
+// Persistent workers only need an explicit restart at deployment time. Keep
+// the old periodic restart for scheduler-driven fallback workers only.
+if ((bool) config('queue.managed_workers.scheduled_restart_enabled', false)) {
+    Schedule::command('queue:restart')
+        ->name('queue:restart:scheduled')
+        ->everyFifteenMinutes();
+}
 
-// Process app jobs on the default queue when no long-running supervisor is available.
-Schedule::command('queue:work database --queue=default --timeout=3600 --tries=3 --sleep=3 --stop-when-empty')
-    ->name('queue:work:default')
-    ->withoutOverlapping(30)
-    ->runInBackground()
-    ->everyMinute();
+Schedule::command('devices:cleanup')->everyFiveMinutes()->withoutOverlapping();
 
-// Process email campaigns, transactional mail, and admin alerts separately so communication jobs
-// are not blocked behind heavier queues like imports or CDN work.
-Schedule::command('queue:work database --queue=communications --timeout=3600 --tries=3 --sleep=3 --stop-when-empty')
-    ->name('queue:work:communications')
-    ->withoutOverlapping(30)
-    ->runInBackground()
-    ->everyMinute();
-
-// Gracefully restart long workers so fresh code/config is picked up.
-Schedule::command('queue:restart')
-    ->name('queue:restart:scheduled')
-    ->everyFifteenMinutes();
+// Retain only the current and preceding two weekly search-interest windows.
+Artisan::command('search-interest:prune', function () {
+    if (! \Illuminate\Support\Facades\Schema::hasTable('search_interest_events')) return;
+    \Illuminate\Support\Facades\DB::table('search_interest_events')->where('week_start', '<', now()->startOfWeek()->subWeeks(2)->toDateString())->delete();
+})->purpose('Remove expired anonymous search interest');
+Schedule::command('search-interest:prune')->daily()->withoutOverlapping();

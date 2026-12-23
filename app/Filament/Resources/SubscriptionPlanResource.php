@@ -39,6 +39,13 @@ class SubscriptionPlanResource extends Resource
                             ->unique(ignoreRecord: true),
                         Forms\Components\Textarea::make('description')
                             ->rows(3),
+                        Forms\Components\FileUpload::make('artwork_path')
+                            ->label('Optional plan artwork')
+                            ->image()
+                            ->disk('public')
+                            ->directory('subscription-plans')
+                            ->maxSize(2048)
+                            ->nullable(),
                     ])->columns(2),
 
                 Forms\Components\Section::make('Pricing & Duration')
@@ -54,6 +61,16 @@ class SubscriptionPlanResource extends Resource
                             ->numeric()
                             ->minValue(0)
                             ->prefix('UGX'),
+                    ])->columns(2),
+
+                Forms\Components\Section::make('Devices & subscription sharing')
+                    ->description('Blank device/stream limits mean unlimited. Existing sessions stay signed in when a plan is reduced. Stream limits are shared across subscription members; linked-device limits apply per account.')
+                    ->schema([
+                        Forms\Components\Toggle::make('device_pairing_enabled')->default(true),
+                        Forms\Components\TextInput::make('max_linked_devices')->numeric()->integer()->minValue(1)->maxValue(100)->nullable(),
+                        Forms\Components\TextInput::make('max_concurrent_streams')->numeric()->integer()->minValue(1)->maxValue(100)->nullable(),
+                        Forms\Components\Toggle::make('subscription_sharing_enabled')->default(false),
+                        Forms\Components\TextInput::make('max_shared_members')->numeric()->integer()->minValue(0)->maxValue(100)->default(0)->required(),
                     ])->columns(2),
 
                 Forms\Components\Section::make('Features')

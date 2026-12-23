@@ -27,6 +27,7 @@ class TelegramToContaboImportJob implements ShouldQueue
 
     public function __construct(public int $videoSourceId)
     {
+        $this->onQueue('contabo-imports');
     }
 
     public function handle(TelebotClientService $telebot, ContaboObjectStorageService $contabo): void
@@ -42,16 +43,19 @@ class TelegramToContaboImportJob implements ShouldQueue
 
         if ($telegramUrl === '') {
             $this->failSource($source, 'Missing Telegram URL.');
+
             return;
         }
 
         if (! $telebot->isConfigured()) {
             $this->failSource($source, $telebot->configurationError());
+
             return;
         }
 
         if ($this->hasTimedOut($metadata)) {
             $this->failSource($source, 'Tele-OB import timed out before telebot produced a downloadable temp URL.');
+
             return;
         }
 
@@ -60,6 +64,7 @@ class TelegramToContaboImportJob implements ShouldQueue
         if ($jobId === '') {
             if (! $this->workerHasCapacity($telebot, $source)) {
                 $this->release($this->capacityRetrySeconds());
+
                 return;
             }
 
@@ -77,10 +82,12 @@ class TelegramToContaboImportJob implements ShouldQueue
                 if (($createResult['status_code'] ?? null) === 429) {
                     $this->markWaiting($source, (string) ($createResult['error'] ?? 'Telebot is currently full.'));
                     $this->release($this->capacityRetrySeconds());
+
                     return;
                 }
 
                 $this->failSource($source, (string) ($createResult['error'] ?? 'Telebot job creation failed.'));
+
                 return;
             }
 
@@ -94,6 +101,7 @@ class TelegramToContaboImportJob implements ShouldQueue
             ]);
 
             $this->release($this->pollIntervalSeconds());
+
             return;
         }
 
@@ -101,6 +109,7 @@ class TelegramToContaboImportJob implements ShouldQueue
 
         if (! ($statusResult['ok'] ?? false)) {
             $this->failSource($source, (string) ($statusResult['error'] ?? 'Could not read telebot job status.'));
+
             return;
         }
 
@@ -118,15 +127,17 @@ class TelegramToContaboImportJob implements ShouldQueue
             ]);
 
             $this->release($this->pollIntervalSeconds());
+
             return;
         }
 
         if (! in_array($status, ['downloaded', 'done'], true)) {
             $this->failSource(
                 $source,
-                (string) ($statusData['error'] ?? $statusData['message'] ?? ('Telebot job finished with status ' . ($status ?: 'unknown') . '.')),
+                (string) ($statusData['error'] ?? $statusData['message'] ?? ('Telebot job finished with status '.($status ?: 'unknown').'.')),
                 $statusData
             );
+
             return;
         }
 
@@ -134,6 +145,7 @@ class TelegramToContaboImportJob implements ShouldQueue
 
         if (! $tempUrl) {
             $this->failSource($source, 'Telebot finished but did not return a temp URL.', $statusData);
+
             return;
         }
 
@@ -157,12 +169,15 @@ class TelegramToContaboImportJob implements ShouldQueue
 
         if (! ($result['ok'] ?? false)) {
             $this->failSource($source->refresh(), (string) ($result['error'] ?? 'Object-storage upload failed.'), $statusData);
+
             return;
         }
 
         $publicUrl = (string) ($result['public_url'] ?? '');
         $objectKey = isset($result['key']) ? (string) $result['key'] : null;
         $resolvedFormat = $this->resolveFormat($source, $publicUrl);
+
+        $inspection = is_array($result['inspection'] ?? null) ? $result['inspection'] : [];
 
         $source->refresh()->update([
             'type' => 'tele_ob',
@@ -188,10 +203,20 @@ class TelegramToContaboImportJob implements ShouldQueue
                 'download_url' => $publicUrl,
                 'mp4_url' => $publicUrl,
                 'playback_type' => strtolower($resolvedFormat) === 'm3u8' ? 'hls' : 'mp4',
+                'media_validation' => $inspection !== [] ? $inspection : null,
+                'media_validation_status' => $inspection !== [] ? 'passed' : 'skipped',
                 'last_message' => 'Telegram video stored on Contabo Object Storage.',
                 'completed_at' => now()->toDateTimeString(),
                 'last_synced_at' => now()->toDateTimeString(),
             ]),
+            'duration_seconds' => isset($result['inspection']['duration_seconds'])
+                ? (int) round((float) $result['inspection']['duration_seconds'])
+                : $source->duration_seconds,
+            'health_status' => $inspection !== [] ? 'healthy' : 'unknown',
+            'last_health_check_at' => $inspection !== [] ? now() : null,
+            'last_health_error' => null,
+            'consecutive_failures' => 0,
+            'verified_at' => $inspection !== [] ? now() : null,
         ]);
 
         if ((bool) config('services.telebot.destroy_after_import', true)) {
@@ -215,6 +240,7 @@ class TelegramToContaboImportJob implements ShouldQueue
 
         if (! ($capacity['ok'] ?? false)) {
             $this->markWaiting($source, (string) ($capacity['error'] ?? 'Could not read telebot worker capacity.'));
+
             return false;
         }
 
@@ -225,7 +251,8 @@ class TelegramToContaboImportJob implements ShouldQueue
         $limit = min($workerLimit, $portalLimit);
 
         if (! ($data['available'] ?? false) || $activeJobs >= $limit) {
-            $this->markWaiting($source, 'Waiting for telebot capacity. Active jobs: ' . $activeJobs . '/' . $limit . '.');
+            $this->markWaiting($source, 'Waiting for telebot capacity. Active jobs: '.$activeJobs.'/'.$limit.'.');
+
             return false;
         }
 

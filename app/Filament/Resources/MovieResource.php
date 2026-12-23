@@ -3,89 +3,42 @@
 namespace App\Filament\Resources;
 
 use App\Filament\Resources\MovieResource\Pages;
-use App\Models\Movie;
-use App\Models\Category;
-use App\Models\VJ;
-use App\Models\MediaLibrary;
-use App\Models\Genre;
 use App\Models\Actor;
+use App\Models\Country;
+use App\Models\Movie;
+use App\Services\CreatorContentWorkflowService;
+use App\Services\MediaSourceMigrationFilterService;
+use App\Filament\Support\TitleQuickCreate;
 use Filament\Forms;
 use Filament\Forms\Form;
+use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Filament\Notifications\Notification;
-use App\Services\CreatorContentWorkflowService;
-use App\Services\UserNotificationService;
 
 class MovieResource extends Resource
 {
     protected static ?string $model = Movie::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-film';
+
     protected static ?string $navigationLabel = 'Movies';
+
     protected static ?string $modelLabel = 'Movie';
+
     protected static ?string $pluralModelLabel = 'Movies';
+
     protected static ?string $navigationGroup = 'Content Management';
+
     protected static ?int $navigationSort = 1;
 
     public static function form(Form $form): Form
     {
         return $form
             ->schema([
-                Forms\Components\Section::make('TMDB Integration')
-                    ->schema([
-                        Forms\Components\TextInput::make('tmdb_search')
-                            ->label('Search TMDB')
-                            ->placeholder('Enter movie name to search')
-                            ->live(onBlur: false)
-                            ->debounce(500)
-                            ->afterStateUpdated(function ($state, Forms\Set $set, Forms\Get $get) {
-                                if (strlen($state) >= 3) {
-                                    $tmdbService = app(\App\Services\TmdbService::class);
-                                    $results = $tmdbService->search($state, 'movie');
-                                    $set('tmdb_search_results', $results['results'] ?? []);
-                                } else {
-                                    $set('tmdb_search_results', []);
-                                }
-                            })
-                            ->helperText('Type at least 3 characters to search'),
-                        Forms\Components\Select::make('tmdb_selected_result')
-                            ->label('Select Movie')
-                            ->options(function (Forms\Get $get) {
-                                $results = $get('tmdb_search_results') ?? [];
-                                $options = [];
-                                foreach ($results as $result) {
-                                    $releaseYear = isset($result['release_date']) ? date('Y', strtotime($result['release_date'])) : '';
-                                    $options[$result['id']] = $result['title'] . ($releaseYear ? ' (' . $releaseYear . ')' : '');
-                                }
-                                return $options;
-                            })
-                            ->searchable(false)
-                            ->live()
-                            ->visible(fn (Forms\Get $get) => !empty($get('tmdb_search_results')))
-                            ->afterStateUpdated(function ($state, Forms\Set $set) {
-                                if ($state) {
-                                    MovieResource::populateMovieFromTmdb((int)$state, $set);
-                                }
-                            }),
-                        Forms\Components\TextInput::make('tmdb_id')
-                            ->label('TMDB ID (Direct)')
-                            ->numeric()
-                            ->helperText('Or enter TMDB ID directly (e.g., 798645)')
-                            ->live()
-                            ->afterStateUpdated(function ($state, Forms\Set $set) {
-                                if ($state && is_numeric($state)) {
-                                    MovieResource::populateMovieFromTmdb((int)$state, $set);
-                                }
-                            }),
-                        Forms\Components\Hidden::make('tmdb_search_results'),
-                        Forms\Components\Hidden::make('tmdb_formatted_data'),
-                    ])
-                    ->collapsible()
-                    ->collapsed(false),
+                TitleQuickCreate::section('movie'),
 
                 Forms\Components\Section::make('Basic Information')
                     ->schema([
@@ -108,7 +61,7 @@ class MovieResource extends Resource
 
                 Forms\Components\Section::make('Media')
                     ->schema([
-                        Forms\Components\FileUpload::make('thumbnail')
+                        \App\Filament\Forms\PublicMediaUpload::make('thumbnail')
                             ->label('Thumbnail (Upload)')
                             ->image()
                             ->directory('thumbnails')
@@ -119,7 +72,7 @@ class MovieResource extends Resource
                             ->url()
                             ->maxLength(255)
                             ->helperText('Or use URL instead of upload (e.g., from TMDB)'),
-                        Forms\Components\FileUpload::make('backdrop')
+                        \App\Filament\Forms\PublicMediaUpload::make('backdrop')
                             ->label('Backdrop (Upload)')
                             ->image()
                             ->directory('backdrops')
@@ -130,6 +83,7 @@ class MovieResource extends Resource
                             ->url()
                             ->maxLength(255)
                             ->helperText('Or use URL instead of upload (e.g., from TMDB)'),
+                        ...\App\Filament\Support\TitleLogoActions::formFields(),
                         Forms\Components\TextInput::make('video_url')
                             ->label('Video URL (Fallback)')
                             ->url()
@@ -146,7 +100,8 @@ class MovieResource extends Resource
                         Forms\Components\Select::make('vj_id')
                             ->label('VJ (Translator)')
                             ->relationship('vj', 'name')
-                            ->searchable(),
+                            ->searchable()
+                            ->hiddenOn('create'),
                         Forms\Components\Select::make('media_library_id')
                             ->label('Media Library / Studio')
                             ->relationship('mediaLibrary', 'name')
@@ -164,7 +119,10 @@ class MovieResource extends Resource
                             ->minValue(0)
                             ->maxValue(10),
                         Forms\Components\DatePicker::make('release_date')
-                            ->required(),
+                            // TMDB titles with an unknown date stay unset rather
+                            // than getting an invented one; manual titles need it.
+                            ->required(fn (Forms\Get $get): bool => blank($get('tmdb_id')))
+                            ->helperText(fn (Forms\Get $get): ?string => filled($get('tmdb_id')) && blank($get('release_date')) ? 'TMDB has no release date for this title.' : null),
                         Forms\Components\TextInput::make('trending_score')
                             ->numeric()
                             ->default(0),
@@ -199,13 +157,13 @@ class MovieResource extends Resource
                             ->numeric()
                             ->minValue(0)
                             ->helperText('Leave empty if rent is not available')
-                            ->visible(fn (Forms\Get $get) => !$get('is_free')),
+                            ->visible(fn (Forms\Get $get) => ! $get('is_free')),
                         Forms\Components\TextInput::make('price_buy')
                             ->label('Buy Price (UGX)')
                             ->numeric()
                             ->minValue(0)
                             ->helperText('Leave empty if buy is not available')
-                            ->visible(fn (Forms\Get $get) => !$get('is_free')),
+                            ->visible(fn (Forms\Get $get) => ! $get('is_free')),
                     ])->columns(2),
 
                 Forms\Components\Section::make('Homepage Featuring')
@@ -268,6 +226,48 @@ class MovieResource extends Resource
                             ->maxLength(255),
                         Forms\Components\TextInput::make('language')
                             ->maxLength(255),
+                    ])->columns(2),
+
+                Forms\Components\Section::make('Catalogue & iOS eligibility')
+                    ->description('Origin is independent of VJ and language. Restricted iOS mode only shows explicitly approved titles from allowed origin countries.')
+                    ->schema([
+                        Forms\Components\Select::make('metadata_source')
+                            ->label('Content source')
+                            ->options(['tmdb' => 'TMDB', 'manual' => 'Manual'])
+                            ->required()
+                            ->live()
+                            ->afterStateUpdated(function ($state, Forms\Get $get, Forms\Set $set): void {
+                                if ($state === 'manual' && blank($get('origin_country_code'))) {
+                                    $set('origin_country_code', 'UG');
+                                }
+                            })
+                            ->default('tmdb'),
+                        Forms\Components\Select::make('origin_country_code')
+                            ->label('Origin country')
+                            ->options(fn () => Country::query()->where('is_active', true)->orderBy('name')->pluck('name', 'code')->all())
+                            ->searchable(),
+                        Forms\Components\Select::make('production_country_codes')
+                            ->label('Production countries')
+                            ->multiple()
+                            ->options(fn () => Country::query()->where('is_active', true)->orderBy('name')->pluck('name', 'code')->all())
+                            ->searchable(),
+                        Forms\Components\Select::make('productionCompanies')
+                            ->label('Production companies')
+                            ->multiple()
+                            ->relationship('productionCompanies', 'name')
+                            ->searchable()
+                            ->preload(),
+                        Forms\Components\Select::make('catalogCollections')
+                            ->label('Catalogue collections')
+                            ->multiple()
+                            ->relationship('catalogCollections', 'name')
+                            ->searchable()
+                            ->preload(),
+                        Forms\Components\Select::make('ios_eligibility')
+                            ->label('iOS eligibility')
+                            ->options(['pending' => 'Pending review', 'approved' => 'Eligible', 'ineligible' => 'Not eligible'])
+                            ->required()
+                            ->default('pending'),
                     ])->columns(2),
 
                 Forms\Components\Section::make('Download Settings')
@@ -343,8 +343,13 @@ class MovieResource extends Resource
                     ])->columns(2),
 
                 Forms\Components\Toggle::make('is_active')
-                    ->label('Active')
+                    ->label(fn (string $operation) => $operation === 'create' ? 'Publish when playable' : 'Active')
+                    ->visible(fn ($record) => ! \App\Services\ContentAutoActivationService::managesInitialPublication($record))
                     ->default(true),
+                Forms\Components\Toggle::make('keep_publication_intent')
+                    ->label('Publish when playable')
+                    ->formatStateUsing(fn ($record) => $record?->publication_status === 'awaiting_source')
+                    ->visible(fn ($record) => \App\Services\ContentAutoActivationService::managesInitialPublication($record)),
             ]);
     }
 
@@ -363,15 +368,19 @@ class MovieResource extends Resource
                             ? $query->whereKey((int) $search)
                             : $query->whereRaw('1 = 0');
                     }),
-                Tables\Columns\ImageColumn::make('thumbnail')
+                \App\Filament\Forms\PublicMediaColumn::make('thumbnail')
                     ->label('Poster')
                     ->size(50),
+                \App\Filament\Support\TitleLogoActions::tableColumn(),
                 Tables\Columns\TextColumn::make('title')
                     ->searchable()
                     ->sortable(),
                 Tables\Columns\TextColumn::make('category.name')
                     ->label('Category')
                     ->sortable(),
+                Tables\Columns\TextColumn::make('metadata_source')->label('Source')->badge()->toggleable(),
+                Tables\Columns\TextColumn::make('origin_country_code')->label('Origin')->badge()->toggleable(),
+                Tables\Columns\TextColumn::make('ios_eligibility')->label('iOS')->badge()->toggleable(),
                 Tables\Columns\TextColumn::make('vj.name')
                     ->label('VJ')
                     ->sortable(),
@@ -399,9 +408,28 @@ class MovieResource extends Resource
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
+                \App\Filament\Support\TitleLogoActions::tableFilter(),
+                Tables\Filters\SelectFilter::make('source_migration')
+                    ->label('Video Source Migration')
+                    ->options(MediaSourceMigrationFilterService::options())
+                    ->query(fn (Builder $query, array $data): Builder => app(MediaSourceMigrationFilterService::class)
+                        ->applyToMovieOrEpisode($query, $data['value'] ?? null)),
                 Tables\Filters\SelectFilter::make('category_id')
                     ->label('Category')
                     ->relationship('category', 'name'),
+                Tables\Filters\SelectFilter::make('origin_country_code')
+                    ->label('Origin country')
+                    ->options(fn () => Country::query()->orderBy('name')->pluck('name', 'code')->all()),
+                Tables\Filters\SelectFilter::make('metadata_source')
+                    ->label('Content source')
+                    ->options(['tmdb' => 'TMDB', 'manual' => 'Manual']),
+                Tables\Filters\SelectFilter::make('ios_eligibility')
+                    ->label('iOS eligibility')
+                    ->options(['pending' => 'Pending review', 'approved' => 'Eligible', 'ineligible' => 'Not eligible']),
+                Tables\Filters\SelectFilter::make('production_company')
+                    ->label('Production company')
+                    ->relationship('productionCompanies', 'name')
+                    ->searchable(),
                 Tables\Filters\SelectFilter::make('media_library_id')
                     ->label('Media Library')
                     ->relationship('mediaLibrary', 'name')
@@ -437,6 +465,7 @@ class MovieResource extends Resource
             ->actions([
                 Tables\Actions\ViewAction::make(),
                 Tables\Actions\EditAction::make(),
+                \App\Filament\Support\TitleLogoActions::importAction(),
                 Tables\Actions\Action::make('approve_creator_submission')
                     ->label('Approve submission')
                     ->icon('heroicon-o-check-circle')
@@ -531,7 +560,16 @@ class MovieResource extends Resource
                     }),
             ])
             ->bulkActions([
+                \App\Filament\Support\TitleLogoActions::bulkImportAction(),
                 Tables\Actions\BulkActionGroup::make([
+                    Tables\Actions\BulkAction::make('mark_ios_eligible')
+                        ->label('Mark iOS eligible')
+                        ->icon('heroicon-o-device-phone-mobile')
+                        ->action(fn ($records) => $records->each->update(['ios_eligibility' => 'approved'])),
+                    Tables\Actions\BulkAction::make('remove_ios_eligibility')
+                        ->label('Remove iOS eligibility')
+                        ->color('warning')
+                        ->action(fn ($records) => $records->each->update(['ios_eligibility' => 'ineligible'])),
                     Tables\Actions\DeleteBulkAction::make(),
                 ]),
             ])
@@ -557,134 +595,6 @@ class MovieResource extends Resource
                     ->danger()
                     ->send();
             }
-        }
-    }
-
-    protected static function populateMovieFromTmdb(int $tmdbId, Forms\Set $set): void
-    {
-        try {
-            $tmdbService = app(\App\Services\TmdbService::class);
-            $tmdbData = $tmdbService->getMovieDetails($tmdbId);
-            
-            if (!$tmdbData) {
-                \Filament\Notifications\Notification::make()
-                    ->warning()
-                    ->title('TMDB Import Failed')
-                    ->body('Could not fetch data from TMDB. Please check the TMDB ID.')
-                    ->send();
-                return;
-            }
-
-            $formattedData = $tmdbService->formatMovieData($tmdbData);
-            
-            // Download and save images to server
-            $thumbnailPath = null;
-            $backdropPath = null;
-            
-            if (!empty($formattedData['thumbnail'])) {
-                $thumbnailPath = $tmdbService->downloadImage(
-                    str_replace('https://image.tmdb.org/t/p/w500', '', parse_url($formattedData['thumbnail'], PHP_URL_PATH)),
-                    'w500',
-                    'poster'
-                );
-            }
-            
-            if (!empty($formattedData['backdrop'])) {
-                $backdropPath = $tmdbService->downloadImage(
-                    str_replace('https://image.tmdb.org/t/p/w1280', '', parse_url($formattedData['backdrop'], PHP_URL_PATH)),
-                    'w1280',
-                    'backdrop'
-                );
-            }
-            
-            // Populate all form fields
-            $set('tmdb_id', $formattedData['tmdb_id']);
-            $set('title', $formattedData['title']);
-            $set('original_title', $formattedData['original_title']);
-            $set('description', $formattedData['description']);
-            $set('tagline', $formattedData['tagline']);
-            
-            // Set downloaded file paths for FileUpload fields
-            if ($thumbnailPath) {
-                $set('thumbnail', [$thumbnailPath]); // FileUpload expects array
-            } else {
-                $set('thumbnail_url', $formattedData['thumbnail']); // Fallback to URL
-            }
-            
-            if ($backdropPath) {
-                $set('backdrop', [$backdropPath]); // FileUpload expects array
-            } else {
-                $set('backdrop_url', $formattedData['backdrop']); // Fallback to URL
-            }
-            $set('rating', $formattedData['rating']);
-            $set('release_date', $formattedData['release_date']);
-            $set('duration', $formattedData['duration']);
-            $set('original_language', $formattedData['original_language']);
-            $set('certificate', $formattedData['certificate']);
-            $set('country', $formattedData['country']);
-            $set('language', $formattedData['language']);
-            $set('budget', $formattedData['budget']);
-            $set('revenue', $formattedData['revenue']);
-            $set('status', $formattedData['status']);
-            $set('homepage', $formattedData['homepage']);
-            $set('popularity', $formattedData['popularity']);
-            $set('vote_count', $formattedData['vote_count']);
-            $set('imdb_id', $formattedData['imdb_id']);
-            
-            // Set genres
-            $genreIds = [];
-            foreach ($formattedData['genres'] as $genreName) {
-                $genre = \App\Models\Genre::firstOrCreate(['name' => $genreName]);
-                $genreIds[] = $genre->id;
-            }
-            $set('genres', $genreIds);
-            
-            // Download and import actor images immediately
-            $actorIds = [];
-            foreach ($formattedData['cast'] as $index => $actorData) {
-                $actorImagePath = null;
-                if (!empty($actorData['profile_path'])) {
-                    // Extract TMDB path from full URL
-                    $tmdbPath = parse_url($actorData['profile_path'], PHP_URL_PATH);
-                    $tmdbPath = str_replace(['/t/p/w500', '/t/p/original'], '', $tmdbPath);
-                    $tmdbPath = ltrim($tmdbPath, '/');
-                    $actorImagePath = $tmdbService->downloadImage($tmdbPath, 'w500', 'actor');
-                }
-                
-                $actor = \App\Models\Actor::firstOrCreate(
-                    ['name' => $actorData['name']],
-                    ['image' => $actorImagePath ?? $actorData['profile_path']]
-                );
-                
-                // Update actor image if downloaded
-                if ($actorImagePath && $actor->image !== $actorImagePath) {
-                    $actor->update(['image' => $actorImagePath]);
-                }
-                
-                // Store just the ID for the form field (Filament relationship field expects array of IDs)
-                $actorIds[] = $actor->id;
-            }
-            // Set actors as array of IDs for Filament relationship field
-            $set('actors', $actorIds);
-            
-            // Store formatted data for afterCreate
-            $set('tmdb_formatted_data', $formattedData);
-            
-            \Filament\Notifications\Notification::make()
-                ->success()
-                ->title('TMDB Data Loaded')
-                ->body('Movie data, images, and ' . count($actorIds) . ' actors have been downloaded and populated. Actors should appear in the Actors & Cast field.')
-                ->send();
-            
-            // Force refresh actors field by setting again to ensure form field updates
-            $set('actors', $actorIds);
-                
-        } catch (\Exception $e) {
-            \Filament\Notifications\Notification::make()
-                ->danger()
-                ->title('TMDB Import Error')
-                ->body('Error: ' . $e->getMessage())
-                ->send();
         }
     }
 

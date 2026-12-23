@@ -10,9 +10,10 @@ use Illuminate\Validation\ValidationException;
 
 class CreatorMonetizationService
 {
-    public function __construct(private readonly CreatorAccessService $access)
-    {
-    }
+    public function __construct(
+        private readonly CreatorAccessService $access,
+        private readonly CreatorProgramService $program,
+    ) {}
 
     public function configure(Model $content, User $user, array $data): CreatorMonetizationSetting
     {
@@ -28,8 +29,19 @@ class CreatorMonetizationService
         $rentPrice = $rentEnabled ? (int) ($data['rent_price_minor'] ?? 0) : null;
         $purchasePrice = $purchaseEnabled ? (int) ($data['purchase_price_minor'] ?? 0) : null;
 
-        $this->validatePrice('rent_price_minor', $rentPrice, (array) config('creator.rent'), $rentEnabled);
-        $this->validatePrice('purchase_price_minor', $purchasePrice, (array) config('creator.purchase'), $purchaseEnabled);
+        $limits = $this->program->priceLimits();
+        $this->validatePrice(
+            'rent_price_minor',
+            $rentPrice,
+            array_merge((array) config('creator.rent'), $limits['rent']),
+            $rentEnabled
+        );
+        $this->validatePrice(
+            'purchase_price_minor',
+            $purchasePrice,
+            array_merge((array) config('creator.purchase'), $limits['purchase']),
+            $purchaseEnabled
+        );
 
         $planIds = array_values(array_unique(array_map('intval', $data['subscription_plan_ids'] ?? [])));
         if ($subscriptionEnabled) {
@@ -66,6 +78,30 @@ class CreatorMonetizationService
         ])->save();
 
         return $setting;
+    }
+
+    /**
+     * The plain price fields follow the same limits as the monetization form.
+     * A price that was already on the title may stay as it is.
+     */
+    public function assertPrices(User $user, array $data, ?Model $current = null): void
+    {
+        if ($user->isAdmin()) {
+            return;
+        }
+        $limits = $this->program->priceLimits();
+        foreach (['price_rent' => 'rent', 'price_buy' => 'purchase'] as $field => $kind) {
+            $price = (int) ($data[$field] ?? 0);
+            if ($price === 0 || ($current && $price === (int) $current->getAttribute($field))) {
+                continue;
+            }
+            ['min_minor' => $min, 'max_minor' => $max] = $limits[$kind];
+            if ($price < $min || $price > $max) {
+                throw ValidationException::withMessages([
+                    $field => ['Choose a price between UGX '.number_format($min).' and UGX '.number_format($max).'.'],
+                ]);
+            }
+        }
     }
 
     private function validatePrice(string $field, ?int $value, array $policy, bool $enabled): void

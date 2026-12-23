@@ -37,6 +37,7 @@ class VideoSourceDerivationService
         $uuid = $derivation['uuid'];
         $sourceId = $derivation['source_id'];
         $baseMeta = [
+            'parent_requested_active' => $source->activationRequested(),
             'cdn_asset_id' => $uuid,
             'cdn_source_id' => $sourceId,
         ];
@@ -87,7 +88,8 @@ class VideoSourceDerivationService
                 'url' => $url,
                 'quality' => $quality,
                 'format' => $format,
-                'is_active' => $isHlsMaster ? (bool) ($existingMetadata['cdn_ready'] ?? $existingMetadata['cdn_hls_ready'] ?? false) : $existing->is_active,
+                'is_active' => $metadata['parent_requested_active'] && ($existingMetadata['requested_active'] ?? true)
+                    && ($isHlsMaster ? (bool) ($existingMetadata['cdn_ready'] ?? $existingMetadata['cdn_hls_ready'] ?? false) : $existing->is_active),
                 'is_primary' => $isHlsMaster && ! (bool) ($existingMetadata['cdn_ready'] ?? $existingMetadata['cdn_hls_ready'] ?? false) ? false : $existing->is_primary,
                 'metadata' => array_merge($existingMetadata, ['cdn_ready' => $existingMetadata['cdn_ready'] ?? false], $metadata),
             ]);
@@ -109,7 +111,7 @@ class VideoSourceDerivationService
             'file_size' => $defaults['file_size'] ?? null,
             'duration_seconds' => $defaults['duration_seconds'] ?? null,
             'is_primary' => $defaults['is_primary'] ?? false,
-            'is_active' => $isHlsMaster ? false : ($defaults['is_active'] ?? true),
+            'is_active' => $metadata['parent_requested_active'] && ! $isHlsMaster && ($defaults['is_active'] ?? true),
             'metadata' => array_merge(['cdn_ready' => ! $isHlsMaster], $metadata),
         ]);
     }

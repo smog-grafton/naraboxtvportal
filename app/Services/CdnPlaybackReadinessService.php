@@ -204,6 +204,7 @@ class CdnPlaybackReadinessService
             'cdn_asset_id' => $derivation['uuid'] ?? null,
             'cdn_source_id' => $derivation['source_id'] ?? null,
             'cdn_ready' => false,
+            'requested_active' => $template->activationRequested(),
         ];
 
         return VideoSource::withoutEvents(fn () => VideoSource::create([
@@ -221,7 +222,7 @@ class CdnPlaybackReadinessService
             'file_size' => config('video_sources.defaults.file_size'),
             'duration_seconds' => config('video_sources.defaults.duration_seconds'),
             'is_primary' => false,
-            'is_active' => $role !== 'hls_master',
+            'is_active' => $metadata['requested_active'] && $role !== 'hls_master',
             'metadata' => $metadata,
         ]));
     }
@@ -343,15 +344,22 @@ class CdnPlaybackReadinessService
 
         VideoSource::withoutEvents(function () use ($source, $metadata, $result): void {
             $source->forceFill([
-                'is_active' => $result['ready'] ? true : $source->is_active,
+                'is_active' => $source->activationRequested() && ($result['ready'] || $source->is_active),
                 'metadata' => $metadata,
             ])->save();
         });
+        if ($result['ready']) {
+            app(ContentAutoActivationService::class)->sourceChanged($source);
+        }
     }
 
     private function activateAndPromote(VideoSource $source): void
     {
+        if (! $source->activationRequested()) {
+            return;
+        }
         $source->forceFill(['is_active' => true])->saveQuietly();
+        app(ContentAutoActivationService::class)->sourceChanged($source);
         app(MediaSourceSelectionService::class)->promoteIfHealthy($source, 'scheduled_health_verification');
     }
 

@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Filament\Concerns\AuthorizesPageAccess;
 use App\Models\PaymentAttempt;
 use App\Models\SecurityEvent;
 use App\Models\User;
@@ -9,9 +10,14 @@ use Filament\Pages\Page;
 
 class SecurityDashboard extends Page
 {
+    use AuthorizesPageAccess;
+
     protected static ?string $navigationIcon = 'heroicon-o-shield-check';
+
     protected static ?string $navigationGroup = 'Security';
+
     protected static ?int $navigationSort = 2;
+
     protected static string $view = 'filament.pages.security-dashboard';
 
     public function metrics(): array

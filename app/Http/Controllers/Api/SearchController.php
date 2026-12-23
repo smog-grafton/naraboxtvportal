@@ -3,14 +3,23 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\Article;
 use App\Models\Movie;
 use App\Models\TVShow;
 use App\Models\VJ;
-use App\Models\Article;
+use App\Services\Catalog\ShowFreshness;
+use App\Services\CatalogMetadataPresenter;
+use App\Services\Media\PlaybackUrlResolver;
+use App\Services\Search\CatalogSearch;
+use App\Services\Search\SearchInterestService;
+use App\Services\Search\TitleDictionary;
+use App\Services\Storage\LaravelAssetUrlResolver;
 use App\Support\EditorialArticlePresenter;
-use App\Services\SearchRelevanceService;
+use App\Support\LegacyCdnUrlResolver;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
 
 /**
  * @group Search
@@ -21,10 +30,10 @@ class SearchController extends Controller
 {
     public function __construct(
         private readonly EditorialArticlePresenter $presenter,
-        private readonly SearchRelevanceService $relevance,
-    )
-    {
-    }
+        private readonly CatalogSearch $catalogue,
+        private readonly TitleDictionary $dictionary,
+        private readonly SearchInterestService $interest,
+    ) {}
 
     private function escapeLike(string $value): string
     {
@@ -53,8 +62,16 @@ class SearchController extends Controller
             preg_split('/\s+/u', $raw, -1, PREG_SPLIT_NO_EMPTY) ?: [],
             static fn ($t) => mb_strlen((string) $t, 'UTF-8') >= 2
         ));
+        $stopWords = ['a', 'an', 'and', 'by', 'for', 'in', 'of', 'on', 'the', 'to', 'vj'];
+        $candidateTokens = array_values(array_filter(
+            $tokens,
+            static fn ($token): bool => ! in_array(mb_strtolower((string) $token, 'UTF-8'), $stopWords, true)
+        ));
+        if ($candidateTokens === []) {
+            $candidateTokens = $tokens;
+        }
 
-        $builder->where(function (Builder $outer) use ($likeRaw, $likeCompact, $tokens, $textFields) {
+        $builder->where(function (Builder $outer) use ($likeRaw, $likeCompact, $tokens, $candidateTokens, $textFields) {
             $outer->where(function (Builder $w) use ($likeRaw, $likeCompact, $textFields) {
                 $textFields($w, $likeRaw, $likeCompact);
             });
@@ -73,9 +90,9 @@ class SearchController extends Controller
             // A bounded any-token candidate pass lets the in-memory scorer
             // recover a title when one word was mistyped ("motro city").
             // The strict score still keeps exact and prefix matches first.
-            if ($tokens !== []) {
-                $outer->orWhere(function (Builder $anyToken) use ($tokens, $textFields) {
-                    foreach ($tokens as $tok) {
+            if ($candidateTokens !== []) {
+                $outer->orWhere(function (Builder $anyToken) use ($candidateTokens, $textFields) {
+                    foreach ($candidateTokens as $tok) {
                         $lt = '%'.$this->escapeLike((string) $tok).'%';
                         $anyToken->orWhere(function (Builder $one) use ($lt, $textFields) {
                             $textFields($one, $lt, null);
@@ -87,177 +104,61 @@ class SearchController extends Controller
     }
 
     /**
-     * Search. Query: q (required). Response: data.archives, data.people, data.intel.
+     * Search. Query: q (required), related (optional boolean).
+     *
+     * Response: data.archives, data.people, data.intel, data.related and
+     * meta.match: "exact", "close" (a spelling was guessed, see
+     * meta.did_you_mean) or "none".
      */
     public function search(Request $request)
     {
-        $query = trim((string) $request->get('q', ''));
+        $query = Str::limit(trim((string) $request->query('q', '')), 120, '');
 
-        if (empty($query)) {
+        if ($query === '') {
             return response()->json([
                 'data' => [
                     'archives' => [],
                     'people' => [],
                     'intel' => [],
+                    'related' => null,
                 ],
+                'meta' => ['query' => '', 'match' => 'none', 'did_you_mean' => null],
             ]);
         }
 
-        $getImageUrl = function ($path) {
-            if (empty($path)) {
-                return null;
-            }
-            if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-                return $path;
-            }
+        $user = $request->user('sanctum') ?? $request->user();
+        $found = $this->catalogue->search($query, $user);
+        $archives = $this->presentTitles($found['titles']);
 
-            return asset('storage/'.$path);
-        };
-
-        $normTitleSql = "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(title,'')), ' ', ''), '-', ''), '_', '')";
-        $normDescSql = "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(description,'')), ' ', ''), '-', ''), '_', '')";
-        $normOriginalTitleSql = "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(original_title,'')), ' ', ''), '-', ''), '_', '')";
-
-        $movieArchives = Movie::where('is_active', true)
-            ->publiclyVisible()
-            ->where(function (Builder $q) use ($query, $normTitleSql, $normDescSql, $normOriginalTitleSql) {
-                $this->applyBroadTextFilter($q, $query, function (Builder $w, string $likeRaw, ?string $likeCompact) use ($normTitleSql, $normDescSql, $normOriginalTitleSql) {
-                    $w->where('title', 'like', $likeRaw)
-                        ->orWhere('original_title', 'like', $likeRaw)
-                        ->orWhere('description', 'like', $likeRaw);
-                    if ($likeCompact !== null) {
-                        $w->orWhereRaw("{$normTitleSql} LIKE ?", [$likeCompact])
-                            ->orWhereRaw("{$normOriginalTitleSql} LIKE ?", [$likeCompact])
-                            ->orWhereRaw("{$normDescSql} LIKE ?", [$likeCompact]);
-                    }
-                });
-                $likeRaw = '%'.$this->escapeLike(trim($query)).'%';
-                $q->orWhereHas('genres', function (Builder $gq) use ($likeRaw) {
-                    $gq->where('name', 'like', $likeRaw);
-                });
-                $q->orWhereHas('vj', function (Builder $vq) use ($likeRaw) {
-                    $vq->where('name', 'like', $likeRaw);
-                });
-            })
-            ->with(['genres', 'vj', 'category'])
-            ->limit(120)
-            ->get()
-            ->unique('id')
-            ->values()
-            ->map(function ($movie) use ($getImageUrl, $query) {
-                return [
-                    'id' => (string) $movie->id,
-                    'slug' => $movie->slug,
-                    'title' => $movie->title,
-                    'description' => $movie->description,
-                    'thumbnail' => $getImageUrl($movie->thumbnail),
-                    'backdrop' => $getImageUrl($movie->backdrop),
-                    'rating' => (float) $movie->rating,
-                    'releaseDate' => $movie->release_date?->format('Y-m-d'),
-                    'category' => $movie->category->name ?? '',
-                    'mediaType' => $movie->media_type,
-                    'media_type' => $movie->media_type === 'SERIES' ? 'TV_SHOW' : $movie->media_type,
-                    'vj' => $movie->vj ? $movie->vj->name : null,
-                    'genre' => $movie->genres->pluck('name')->toArray(),
-                    'trendingScore' => $movie->trending_score,
-                    'accessType' => $movie->access_type,
-                    'videoUrl' => app(\App\Support\LegacyCdnUrlResolver::class)->resolve($movie->video_url),
-                    'duration' => $movie->duration,
-                    '_search_score' => $this->relevance->score(
-                        $query,
-                        $movie->title,
-                        $movie->description,
-                        $movie->genres->pluck('name')->all(),
-                        $movie->vj?->name,
-                        $movie->original_title,
-                    ),
-                ];
-            });
-
-        $tvArchives = TVShow::where('is_active', true)
-            ->publiclyVisible()
-            ->where(function (Builder $q) use ($query, $normTitleSql, $normDescSql, $normOriginalTitleSql) {
-                $this->applyBroadTextFilter($q, $query, function (Builder $w, string $likeRaw, ?string $likeCompact) use ($normTitleSql, $normDescSql, $normOriginalTitleSql) {
-                    $w->where('title', 'like', $likeRaw)
-                        ->orWhere('original_title', 'like', $likeRaw)
-                        ->orWhere('description', 'like', $likeRaw);
-                    if ($likeCompact !== null) {
-                        $w->orWhereRaw("{$normTitleSql} LIKE ?", [$likeCompact])
-                            ->orWhereRaw("{$normOriginalTitleSql} LIKE ?", [$likeCompact])
-                            ->orWhereRaw("{$normDescSql} LIKE ?", [$likeCompact]);
-                    }
-                });
-                $likeRaw = '%'.$this->escapeLike(trim($query)).'%';
-                $q->orWhereHas('genres', function (Builder $gq) use ($likeRaw) {
-                    $gq->where('name', 'like', $likeRaw);
-                });
-                $q->orWhereHas('vj', function (Builder $vq) use ($likeRaw) {
-                    $vq->where('name', 'like', $likeRaw);
-                });
-            })
-            ->with(['genres', 'vj', 'category'])
-            ->limit(120)
-            ->get()
-            ->unique('id')
-            ->values()
-            ->map(function ($show) use ($getImageUrl, $query) {
-                return [
-                    'id' => (string) $show->id,
-                    'slug' => $show->slug,
-                    'title' => $show->title,
-                    'description' => $show->description,
-                    'thumbnail' => $getImageUrl($show->thumbnail),
-                    'backdrop' => $getImageUrl($show->backdrop),
-                    'rating' => (float) $show->rating,
-                    'releaseDate' => $show->release_date?->format('Y-m-d'),
-                    'category' => $show->category->name ?? '',
-                    'mediaType' => 'TV_SHOW',
-                    'media_type' => 'TV_SHOW',
-                    'vj' => $show->vj ? $show->vj->name : null,
-                    'genre' => $show->genres->pluck('name')->toArray(),
-                    'trendingScore' => $show->trending_score,
-                    'accessType' => $show->access_type,
-                    'videoUrl' => null,
-                    'duration' => $show->duration,
-                    '_search_score' => $this->relevance->score(
-                        $query,
-                        $show->title,
-                        $show->description,
-                        $show->genres->pluck('name')->all(),
-                        $show->vj?->name,
-                        $show->original_title,
-                    ),
-                ];
-            });
-
-        $archives = $movieArchives
-            ->concat($tvArchives)
-            ->sort(function (array $a, array $b) {
-                return ((int) ($b['_search_score'] ?? 0) <=> (int) ($a['_search_score'] ?? 0))
-                    ?: ((float) ($b['trendingScore'] ?? 0) <=> (float) ($a['trendingScore'] ?? 0))
-                    ?: ((float) ($b['rating'] ?? 0) <=> (float) ($a['rating'] ?? 0))
-                    ?: strcmp((string) ($a['title'] ?? ''), (string) ($b['title'] ?? ''));
-            })
-            ->take(40)
-            ->map(function (array $item) {
-                unset($item['_search_score']);
-
-                return $item;
-            })
-            ->values();
+        // Offer something to watch next to a short list of results. Clients can
+        // also ask for it outright with related=1.
+        $related = null;
+        if ($request->boolean('related', $archives->count() < 6)) {
+            $suggestions = $this->catalogue->related($found['titles'], $user);
+            $related = [
+                'heading' => $suggestions['heading'],
+                'archives' => $this->presentTitles($suggestions['titles'])->all(),
+            ];
+        }
 
         $normVjName = "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(name,'')), ' ', ''), '-', ''), '_', '')";
         $normVjBio = "REPLACE(REPLACE(REPLACE(LOWER(COALESCE(bio,'')), ' ', ''), '-', ''), '_', '')";
 
+        // Names that sound right come first ("vj juniour"), then VJs who mention the words.
+        $vjOrder = array_flip(array_column($this->dictionary->matchVjs($query), 'id'));
+
         $people = VJ::where('is_active', true)
-            ->where(function (Builder $q) use ($query, $normVjName, $normVjBio) {
-                $this->applyBroadTextFilter($q, $query, function (Builder $w, string $likeRaw, ?string $likeCompact) use ($normVjName, $normVjBio) {
-                    $w->where('name', 'like', $likeRaw)
-                        ->orWhere('bio', 'like', $likeRaw);
-                    if ($likeCompact !== null) {
-                        $w->orWhereRaw("{$normVjName} LIKE ?", [$likeCompact])
-                            ->orWhereRaw("{$normVjBio} LIKE ?", [$likeCompact]);
-                    }
+            ->where(function (Builder $q) use ($query, $normVjName, $normVjBio, $vjOrder) {
+                $q->whereIn('id', array_keys($vjOrder));
+                $q->orWhere(function (Builder $q) use ($query, $normVjName, $normVjBio) {
+                    $this->applyBroadTextFilter($q, $query, function (Builder $w, string $likeRaw, ?string $likeCompact) use ($normVjName, $normVjBio) {
+                        $w->where('name', 'like', $likeRaw)
+                            ->orWhere('bio', 'like', $likeRaw);
+                        if ($likeCompact !== null) {
+                            $w->orWhereRaw("{$normVjName} LIKE ?", [$likeCompact])
+                                ->orWhereRaw("{$normVjBio} LIKE ?", [$likeCompact]);
+                        }
+                    });
                 });
                 $likeRaw = '%'.$this->escapeLike(trim($query)).'%';
                 $q->orWhereHas('genres', function (Builder $gq) use ($likeRaw) {
@@ -265,16 +166,20 @@ class SearchController extends Controller
                 });
             })
             ->with('genres')
+            ->when($vjOrder !== [], fn (Builder $q) => $q->orderByRaw('id IN ('.implode(',', array_keys($vjOrder)).') DESC'))
+            ->orderByDesc('translated_count')
             ->limit(18)
             ->get()
-            ->unique('id')
+            ->sortBy(fn (VJ $vj): int => $vjOrder[$vj->id] ?? PHP_INT_MAX)
             ->values()
-            ->map(function ($vj) use ($getImageUrl) {
+            ->map(function ($vj) {
                 return [
                     'id' => (string) $vj->id,
+                    'search_selection_type' => 'vj',
+                    'search_selection_token' => $this->interest->token('vj', $vj->id),
                     'name' => $vj->name,
-                    'image' => $getImageUrl($vj->image),
-                    'banner' => $getImageUrl($vj->banner),
+                    'image' => $this->imageUrl($vj->image),
+                    'banner' => $this->imageUrl($vj->banner),
                     'rating' => (float) $vj->rating,
                     'specialty' => $vj->genres->pluck('name')->toArray(),
                     'bio' => $vj->bio,
@@ -307,7 +212,74 @@ class SearchController extends Controller
                 'archives' => $archives->all(),
                 'people' => $people->all(),
                 'intel' => $intel->values()->all(),
+                'related' => $related,
+            ],
+            'meta' => [
+                'query' => $query,
+                'match' => $found['match'],
+                'did_you_mean' => $found['did_you_mean'],
             ],
         ]);
+    }
+
+    /**
+     * @param  Collection<int, Movie|TVShow>  $titles
+     * @return Collection<int, array<string, mixed>>
+     */
+    private function presentTitles(Collection $titles): Collection
+    {
+        // Series say what is new ("New Season 3", "2 New Episodes").
+        $freshness = app(ShowFreshness::class);
+        $freshness->prime($titles->whereInstanceOf(TVShow::class)->pluck('id'));
+
+        return $titles->map(function (Movie|TVShow $title) use ($freshness): array {
+            $isShow = $title instanceof TVShow;
+            $type = $isShow ? 'tv_show' : 'movie';
+            $mediaType = $isShow ? 'TV_SHOW' : $title->media_type;
+            $item = [
+                'id' => (string) $title->id,
+                'search_selection_type' => $type,
+                'search_selection_token' => $this->interest->token($type, $title->id),
+                'slug' => $title->slug,
+                'title' => $title->title,
+                'description' => $title->description,
+                'thumbnail' => $this->imageUrl($title->thumbnail),
+                'backdrop' => $this->imageUrl($title->backdrop),
+                'logo' => CatalogMetadataPresenter::logoUrl($title->logo),
+                'rating' => (float) $title->rating,
+                'certificate' => $title->certificate ?: null,
+                'releaseDate' => $title->release_date?->format('Y-m-d'),
+                'release_year' => $title->release_date ? (int) $title->release_date->format('Y') : null,
+                'category' => $title->category->name ?? '',
+                'mediaType' => $mediaType,
+                'media_type' => $mediaType === 'SERIES' ? 'TV_SHOW' : $mediaType,
+                'vj' => $title->vj?->name,
+                'genre' => $title->genres->pluck('name')->toArray(),
+                'trendingScore' => $title->trending_score,
+                'is_free' => (bool) $title->is_free,
+                'accessType' => $title->is_free ? 'FREE' : $title->access_type,
+                // Playback always goes through the entitlement checks; only a
+                // free film's address may appear in a public response.
+                'videoUrl' => ! $isShow && $title->is_free
+                    ? app(PlaybackUrlResolver::class)->resolve(app(LegacyCdnUrlResolver::class)->resolve($title->video_url))
+                    : null,
+                'duration' => $title->duration,
+                'metadata_source' => $title->metadata_source ?: ($title->tmdb_id ? 'tmdb' : 'manual'),
+                'origin_country' => $title->originCountry ? ['code' => $title->originCountry->code, 'name' => $title->originCountry->name] : null,
+                'production_companies' => $title->productionCompanies->map(fn ($company) => ['id' => $company->id, 'name' => $company->name, 'slug' => $company->slug])->values(),
+                'catalog_collections' => $title->catalogCollections->map(fn ($collection) => ['id' => $collection->id, 'name' => $collection->name, 'slug' => $collection->slug])->values(),
+                'ios_eligible' => $title->ios_eligibility === 'approved',
+            ];
+            if ($isShow) {
+                $item['freshness'] = $freshness->for((int) $title->id);
+            }
+
+            return $item;
+        })->values();
+    }
+
+    private function imageUrl(?string $path): ?string
+    {
+        return empty($path) ? null : app(LaravelAssetUrlResolver::class)->publicUrl($path);
     }
 }

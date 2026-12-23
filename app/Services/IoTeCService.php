@@ -6,11 +6,10 @@ use App\Models\PaymentGateway;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class IoTeCService
 {
-    private const CACHE_KEY = 'iotec_access_token';
-
     private string $clientId;
 
     private string $clientSecret;
@@ -22,6 +21,8 @@ class IoTeCService
     private string $payBaseUrl;
 
     private ?string $walletId = null;
+
+    private string $tokenCacheKey;
 
     public function __construct(?PaymentGateway $gateway = null)
     {
@@ -43,6 +44,10 @@ class IoTeCService
             $walletId = env('IOTEC_WALLET_ID', '');
             $this->walletId = $walletId !== '' ? trim($walletId) : null;
         }
+
+        // Gateways can be configured per database record. A single global token cache
+        // could otherwise reuse one wallet's token for another wallet.
+        $this->tokenCacheKey = 'iotec_access_token:'.sha1($this->clientId.'|'.$this->idBaseUrl);
     }
 
     /**
@@ -55,9 +60,10 @@ class IoTeCService
             return $digits;
         }
         if (str_starts_with($digits, '0')) {
-            return '256' . substr($digits, 1);
+            return '256'.substr($digits, 1);
         }
-        return '256' . $digits;
+
+        return '256'.$digits;
     }
 
     /**
@@ -66,6 +72,7 @@ class IoTeCService
     public static function validatePhone(string $phone): bool
     {
         $normalized = self::normalizePhone($phone);
+
         return strlen($normalized) === 12 && str_starts_with($normalized, '256') && ctype_digit($normalized);
     }
 
@@ -78,7 +85,8 @@ class IoTeCService
         if (strlen($n) < 4) {
             return '***';
         }
-        return '+' . substr($n, 0, 3) . '***' . substr($n, -3);
+
+        return '+'.substr($n, 0, 3).'***'.substr($n, -3);
     }
 
     /**
@@ -86,30 +94,46 @@ class IoTeCService
      */
     public function getAccessToken(): ?string
     {
-        $cached = Cache::get(self::CACHE_KEY);
+        $cached = Cache::get($this->tokenCacheKey);
         if ($cached) {
             return $cached;
         }
 
-        $response = Http::asForm()->post($this->idBaseUrl . '/connect/token', [
-            'client_id' => $this->clientId,
-            'client_secret' => $this->clientSecret,
-            'grant_type' => $this->grantType,
-        ]);
+        try {
+            $response = Http::asForm()
+                ->connectTimeout((int) config('services.iotec.connect_timeout', 10))
+                ->timeout((int) config('services.iotec.timeout', 30))
+                ->post($this->idBaseUrl.'/connect/token', [
+                    'client_id' => $this->clientId,
+                    'client_secret' => $this->clientSecret,
+                    'grant_type' => $this->grantType,
+                ]);
+        } catch (Throwable $exception) {
+            Log::warning('ioTec token transport failure', [
+                'error' => $exception->getMessage(),
+            ]);
+
+            return null;
+        }
 
         $data = $response->json();
         if (! $response->successful() || empty($data['access_token'])) {
             Log::warning('ioTec token request failed', [
                 'status' => $response->status(),
-                'body' => $response->body(),
             ]);
+
             return null;
         }
 
         $ttl = max(60, (int) ($data['expires_in'] ?? 300) - 30);
-        Cache::put(self::CACHE_KEY, $data['access_token'], $ttl);
+        Cache::put($this->tokenCacheKey, $data['access_token'], $ttl);
 
         return $data['access_token'];
+    }
+
+    public function isConfigured(): bool
+    {
+        return $this->clientId !== '' && $this->clientSecret !== '' && $this->walletId !== null && $this->walletId !== '';
     }
 
     /**
@@ -153,9 +177,23 @@ class IoTeCService
             $payload['payeeNote'] = substr($payeeNote, 0, 100);
         }
 
-        $response = Http::withToken($token)
-            ->acceptJson()
-            ->post($this->payBaseUrl . '/api/collections/collect', $payload);
+        try {
+            $response = Http::withToken($token)
+                ->acceptJson()
+                ->connectTimeout((int) config('services.iotec.connect_timeout', 10))
+                ->timeout((int) config('services.iotec.timeout', 30))
+                ->post($this->payBaseUrl.'/api/collections/collect', $payload);
+        } catch (Throwable $exception) {
+            Log::warning('ioTec collect transport failure', [
+                'external_id' => $transactionRef,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return [
+                'error' => 'ioTec did not confirm whether the payment request was created.',
+                'transport_error' => true,
+            ];
+        }
 
         $data = $response->json();
         if (! $response->successful()) {
@@ -164,6 +202,7 @@ class IoTeCService
                 'external_id' => $transactionRef,
                 'payer_masked' => self::maskPhone($payer),
             ]);
+
             return [
                 'error' => $data['error'] ?? $data['message'] ?? $response->body() ?: 'Collect request failed',
             ];
@@ -178,6 +217,9 @@ class IoTeCService
         return [
             'request_id' => $requestId,
             'status' => $status,
+            'normalized' => $this->mapStatus($status),
+            'provider_status_code' => $data['statusCode'] ?? null,
+            'provider_status_message' => $data['statusMessage'] ?? null,
             'raw' => $data,
         ];
     }
@@ -238,9 +280,23 @@ class IoTeCService
         }
         $payload = array_filter($payload, fn ($v) => $v !== null);
 
-        $response = Http::withToken($token)
-            ->acceptJson()
-            ->post($this->payBaseUrl . '/api/collections/collect', $payload);
+        try {
+            $response = Http::withToken($token)
+                ->acceptJson()
+                ->connectTimeout((int) config('services.iotec.connect_timeout', 10))
+                ->timeout((int) config('services.iotec.timeout', 30))
+                ->post($this->payBaseUrl.'/api/collections/collect', $payload);
+        } catch (Throwable $exception) {
+            Log::warning('ioTec card collect transport failure', [
+                'external_id' => $transactionRef,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return [
+                'error' => 'ioTec did not confirm whether the card payment request was created.',
+                'transport_error' => true,
+            ];
+        }
 
         $data = $response->json();
         if (! $response->successful()) {
@@ -248,6 +304,7 @@ class IoTeCService
                 'status' => $response->status(),
                 'external_id' => $transactionRef,
             ]);
+
             return [
                 'error' => $data['error'] ?? $data['message'] ?? $response->body() ?: 'Card collect request failed',
             ];
@@ -261,6 +318,9 @@ class IoTeCService
         return [
             'request_id' => $requestId,
             'status' => $data['status'] ?? 'Pending',
+            'normalized' => $this->mapStatus((string) ($data['status'] ?? 'Pending')),
+            'provider_status_code' => $data['statusCode'] ?? null,
+            'provider_status_message' => $data['statusMessage'] ?? null,
             'card_redirect_url' => $data['cardRedirectUrl'] ?? null,
             'vendor' => $data['vendor'] ?? null,
             'raw' => $data,
@@ -272,30 +332,55 @@ class IoTeCService
      */
     public function getStatus(string $requestId): array
     {
+        return $this->fetchStatus('/api/collections/status/'.rawurlencode($requestId));
+    }
+
+    /**
+     * Recover a collection after an initiation timeout using NaraBox's external reference.
+     * A not-found/transport response is deliberately `unknown`, never `failed`.
+     */
+    public function getStatusByExternalId(string $externalId): array
+    {
+        return $this->fetchStatus('/api/collections/external-id/'.rawurlencode($externalId));
+    }
+
+    private function fetchStatus(string $path): array
+    {
         $token = $this->getAccessToken();
         if (! $token) {
-            return ['normalized' => 'failed', 'error' => 'No access token'];
+            return ['normalized' => 'unknown', 'error' => 'ioTec status could not be authenticated', 'transport_error' => true];
         }
 
-        $response = Http::withToken($token)
-            ->acceptJson()
-            ->get($this->payBaseUrl . '/api/collections/status/' . $requestId);
+        try {
+            $response = Http::withToken($token)
+                ->acceptJson()
+                ->connectTimeout((int) config('services.iotec.connect_timeout', 10))
+                ->timeout((int) config('services.iotec.timeout', 30))
+                ->get($this->payBaseUrl.$path);
+        } catch (Throwable $exception) {
+            Log::warning('ioTec status transport failure', ['path' => $path, 'error' => $exception->getMessage()]);
 
-        $data = $response->json();
+            return ['normalized' => 'unknown', 'error' => 'ioTec status is temporarily unavailable', 'transport_error' => true];
+        }
+
+        $data = is_array($response->json()) ? $response->json() : [];
         if (! $response->successful()) {
             return [
-                'normalized' => 'failed',
-                'error' => $data['message'] ?? $response->body() ?: 'Status request failed',
+                'normalized' => 'unknown',
+                'error' => $data['message'] ?? $data['statusMessage'] ?? 'ioTec status could not be confirmed',
+                'transport_error' => true,
+                'http_status' => $response->status(),
                 'raw' => $data,
             ];
         }
 
-        $status = $data['status'] ?? 'Pending';
-        $normalized = $this->mapStatus($status);
+        $status = (string) ($data['status'] ?? 'Pending');
 
         return [
-            'normalized' => $normalized,
+            'normalized' => $this->mapStatus($status),
             'status' => $status,
+            'provider_status_code' => $data['statusCode'] ?? null,
+            'provider_status_message' => $data['statusMessage'] ?? null,
             'raw' => $data,
         ];
     }
@@ -309,10 +394,14 @@ class IoTeCService
         if (in_array($s, ['failed', 'cancelled', 'rejected', 'rolledback'], true)) {
             return 'failed';
         }
-        if (in_array($s, ['pending', 'senttovendor', 'awaitingapproval', 'scheduled'], true)) {
+        if ($s === 'senttovendor') {
+            return 'processing';
+        }
+        if (in_array($s, ['pending', 'awaitingapproval', 'scheduled'], true)) {
             return 'pending';
         }
-        return 'pending';
+
+        return 'unknown';
     }
 
     /**
@@ -321,17 +410,18 @@ class IoTeCService
      */
     public function disburse(
         string $externalId,
-        float $amount,
+        int $amount,
         string $payeeMsisdn,
         ?string $payeeName = null,
-        ?string $payeeNote = null
+        ?string $payeeNote = null,
+        ?string $payerNote = null
     ): array {
         $token = $this->getAccessToken();
         if (! $token) {
             return ['error' => 'Failed to obtain ioTec access token'];
         }
 
-        $amountInt = (int) round($amount);
+        $amountInt = $amount;
         if ($amountInt < 500) {
             return ['error' => 'Amount must be at least 500 UGX'];
         }
@@ -351,6 +441,7 @@ class IoTeCService
             'externalId' => $externalId,
             'currency' => 'UGX',
             'walletId' => $this->walletId,
+            'category' => 'MobileMoney',
         ];
         if ($payeeName !== null && $payeeName !== '') {
             $payload['payeeName'] = substr($payeeName, 0, 200);
@@ -358,10 +449,28 @@ class IoTeCService
         if ($payeeNote !== null && $payeeNote !== '') {
             $payload['payeeNote'] = substr($payeeNote, 0, 100);
         }
+        if ($payerNote !== null && $payerNote !== '') {
+            $payload['payerNote'] = substr($payerNote, 0, 100);
+        }
 
-        $response = Http::withToken($token)
-            ->acceptJson()
-            ->post($this->payBaseUrl . '/api/disbursements/disburse', $payload);
+        try {
+            $response = Http::withToken($token)
+                ->acceptJson()
+                ->connectTimeout((int) config('services.iotec.connect_timeout', 10))
+                ->timeout((int) config('services.iotec.timeout', 30))
+                ->post($this->payBaseUrl.'/api/disbursements/disburse', $payload);
+        } catch (Throwable $exception) {
+            Log::warning('ioTec disburse transport failure', [
+                'external_id' => $externalId,
+                'payee_masked' => self::maskPhone($payeeMsisdn),
+                'error' => $exception->getMessage(),
+            ]);
+
+            return [
+                'error' => 'ioTec did not confirm whether the payout request was created.',
+                'transport_error' => true,
+            ];
+        }
 
         $data = $response->json();
         if (! $response->successful()) {
@@ -370,6 +479,7 @@ class IoTeCService
                 'external_id' => $externalId,
                 'payee_masked' => self::maskPhone($payeeMsisdn),
             ]);
+
             return [
                 'error' => $data['message'] ?? $data['error'] ?? $response->body() ?: 'Disburse request failed',
             ];
@@ -384,6 +494,7 @@ class IoTeCService
         return [
             'request_id' => $requestId,
             'status' => $status,
+            'normalized' => $this->mapStatus($status),
             'raw' => $data,
         ];
     }
@@ -393,30 +504,51 @@ class IoTeCService
      */
     public function getDisbursementStatus(string $transactionId): array
     {
+        return $this->fetchDisbursementStatus('/api/disbursements/status/'.rawurlencode($transactionId));
+    }
+
+    public function getDisbursementStatusByExternalId(string $externalId): array
+    {
+        return $this->fetchDisbursementStatus('/api/disbursements/external-id/'.rawurlencode($externalId));
+    }
+
+    private function fetchDisbursementStatus(string $path): array
+    {
         $token = $this->getAccessToken();
         if (! $token) {
-            return ['normalized' => 'failed', 'error' => 'No access token'];
+            return ['normalized' => 'unknown', 'error' => 'ioTec status could not be authenticated', 'transport_error' => true];
         }
 
-        $response = Http::withToken($token)
-            ->acceptJson()
-            ->get($this->payBaseUrl . '/api/disbursements/status/' . $transactionId);
+        try {
+            $response = Http::withToken($token)
+                ->acceptJson()
+                ->connectTimeout((int) config('services.iotec.connect_timeout', 10))
+                ->timeout((int) config('services.iotec.timeout', 30))
+                ->get($this->payBaseUrl.$path);
+        } catch (Throwable $exception) {
+            Log::warning('ioTec disbursement status transport failure', ['path' => $path, 'error' => $exception->getMessage()]);
 
-        $data = $response->json();
+            return ['normalized' => 'unknown', 'error' => 'ioTec status is temporarily unavailable', 'transport_error' => true];
+        }
+
+        $data = is_array($response->json()) ? $response->json() : [];
         if (! $response->successful()) {
             return [
-                'normalized' => 'failed',
-                'error' => $data['message'] ?? $response->body() ?: 'Status request failed',
+                'normalized' => 'unknown',
+                'error' => $data['message'] ?? $data['statusMessage'] ?? 'ioTec status could not be confirmed',
+                'transport_error' => $response->serverError() || $response->status() === 429,
+                'http_status' => $response->status(),
                 'raw' => $data,
             ];
         }
 
-        $status = $data['status'] ?? 'Pending';
-        $normalized = $this->mapStatus($status);
+        $status = (string) ($data['status'] ?? 'Pending');
 
         return [
-            'normalized' => $normalized,
+            'normalized' => $this->mapStatus($status),
             'status' => $status,
+            'provider_status_code' => $data['statusCode'] ?? null,
+            'provider_status_message' => $data['statusMessage'] ?? null,
             'raw' => $data,
         ];
     }
@@ -464,7 +596,7 @@ class IoTeCService
 
         $response = Http::withToken($token)
             ->acceptJson()
-            ->post($this->payBaseUrl . '/api/disbursements/bank-disburse', $payload);
+            ->post($this->payBaseUrl.'/api/disbursements/bank-disburse', $payload);
 
         $data = $response->json();
         if (! $response->successful()) {
@@ -472,6 +604,7 @@ class IoTeCService
                 'status' => $response->status(),
                 'external_id' => $externalId,
             ]);
+
             return [
                 'error' => $data['message'] ?? $data['error'] ?? $response->body() ?: 'Bank disburse request failed',
             ];

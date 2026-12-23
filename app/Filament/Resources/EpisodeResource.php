@@ -5,23 +5,28 @@ namespace App\Filament\Resources;
 use App\Filament\Resources\EpisodeResource\Pages;
 use App\Filament\Resources\EpisodeResource\RelationManagers;
 use App\Models\Episode;
+use App\Services\MediaSourceMigrationFilterService;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\Eloquent\SoftDeletingScope;
 
 class EpisodeResource extends Resource
 {
     protected static ?string $model = Episode::class;
 
     protected static ?string $navigationIcon = 'heroicon-o-film';
+
     protected static ?string $navigationLabel = 'Episodes';
+
     protected static ?string $modelLabel = 'Episode';
+
     protected static ?string $pluralModelLabel = 'Episodes';
+
     protected static ?string $navigationGroup = 'Content Management';
+
     protected static ?int $navigationSort = 5;
 
     public static function form(Form $form): Form
@@ -58,6 +63,11 @@ class EpisodeResource extends Resource
                     ->maxLength(255)
                     ->default(null)
                     ->helperText('Note: Use Video Sources tab for managing multiple video sources. This field is kept for backward compatibility.'),
+                Forms\Components\Select::make('publication_status')
+                    ->label('Publication intent')
+                    ->options(['awaiting_source' => 'Publish when playable', 'draft' => 'Hold'])
+                    ->visible(fn ($record) => $record && ! $record->is_active && ! $record->published_at
+                        && $record->submission_origin === 'administrator' && $record->editorial_status === 'approved'),
                 Forms\Components\Toggle::make('download_enabled')
                     ->required(),
                 Forms\Components\Section::make('Notifications')
@@ -67,8 +77,18 @@ class EpisodeResource extends Resource
                             ->default(false),
                         Forms\Components\Toggle::make('send_push_on_save')
                             ->label('Create inbox notification after save')
-                            ->default(true),
+                            ->default(false),
                     ])->columns(2),
+                Forms\Components\Section::make('Video source (optional)')
+                    ->description('Paste a link to add the first video source with the show\'s source defaults. Leave blank to create only the episode.')
+                    ->visibleOn('create')
+                    ->schema(\App\Filament\Support\EpisodeSourceActions::fields(
+                        fn (Forms\Get $get): ?\App\Models\Episode => filled($get('season_id')) && ($season = \App\Models\Season::query()->find((int) $get('season_id')))
+                            ? (new \App\Models\Episode)->setRelation('season', $season)
+                            : null,
+                        required: false,
+                        prefix: 'first_source.',
+                    )),
             ]);
     }
 
@@ -113,7 +133,11 @@ class EpisodeResource extends Resource
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
-                //
+                Tables\Filters\SelectFilter::make('source_migration')
+                    ->label('Video Source Migration')
+                    ->options(MediaSourceMigrationFilterService::options())
+                    ->query(fn (Builder $query, array $data): Builder => app(MediaSourceMigrationFilterService::class)
+                        ->applyToMovieOrEpisode($query, $data['value'] ?? null)),
             ])
             ->actions([
                 Tables\Actions\ViewAction::make(),

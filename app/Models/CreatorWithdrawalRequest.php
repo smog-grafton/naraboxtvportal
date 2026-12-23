@@ -30,6 +30,17 @@ class CreatorWithdrawalRequest extends Model
         'provider_status',
         'last_reconciled_at',
         'provider_confirmed_at',
+        'fee_type',
+        'fee_rate_bps',
+        'fee_amount_minor',
+        'net_amount_minor',
+        'payout_snapshot',
+        'external_id',
+        'manual_payment_amount_minor',
+        'manual_payment_method',
+        'manual_payment_reference',
+        'manual_paid_by',
+        'manual_paid_at',
     ];
 
     protected function casts(): array
@@ -42,6 +53,12 @@ class CreatorWithdrawalRequest extends Model
             'meta' => 'array',
             'last_reconciled_at' => 'datetime',
             'provider_confirmed_at' => 'datetime',
+            'fee_rate_bps' => 'integer',
+            'fee_amount_minor' => 'integer',
+            'net_amount_minor' => 'integer',
+            'payout_snapshot' => 'encrypted:array',
+            'manual_payment_amount_minor' => 'integer',
+            'manual_paid_at' => 'datetime',
         ];
     }
 
@@ -53,6 +70,8 @@ class CreatorWithdrawalRequest extends Model
     public const STATUS_FAILED = 'failed';
     public const STATUS_REJECTED = 'rejected';
     public const STATUS_CANCELLED = 'cancelled';
+    public const STATUS_DISBURSEMENT_PENDING = 'disbursement_pending';
+    public const STATUS_SENT_TO_VENDOR = 'sent_to_vendor';
 
     public function user(): BelongsTo
     {
@@ -92,5 +111,22 @@ class CreatorWithdrawalRequest extends Model
     public function isCancellable(): bool
     {
         return in_array($this->status, [self::STATUS_PENDING, self::STATUS_UNDER_REVIEW]);
+    }
+
+    public function grossAmountMinor(): int
+    {
+        return (int) ($this->amount_minor ?? \App\Services\MoneyService::toMinor((string) $this->amount));
+    }
+
+    public function feeAmountMinor(): int
+    {
+        return max(0, (int) ($this->fee_amount_minor ?? 0));
+    }
+
+    public function netAmountMinor(): int
+    {
+        $net = (int) ($this->net_amount_minor ?? 0);
+
+        return $net > 0 ? $net : max(0, $this->grossAmountMinor() - $this->feeAmountMinor());
     }
 }

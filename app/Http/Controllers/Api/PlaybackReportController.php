@@ -2,7 +2,6 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Events\PlaybackIssueReported;
 use App\Http\Controllers\Controller;
 use App\Services\PlaybackHealthService;
 use Illuminate\Http\Request;
@@ -42,8 +41,6 @@ class PlaybackReportController extends Controller
         $report = $playbackHealthService->createReport(array_merge($validated, [
             'user_id' => $user?->id,
         ]));
-
-        event(new PlaybackIssueReported($report));
 
         return response()->json([
             'success' => true,

@@ -13,6 +13,8 @@ class SendTemplatedEmailJob implements ShouldQueue
 
     public int $tries = 3;
 
+    public int $timeout = 120;
+
     public function __construct(
         public string $to,
         public string $templateName,
@@ -22,7 +24,13 @@ class SendTemplatedEmailJob implements ShouldQueue
         public ?int $recipientId = null,
         public ?int $logId = null,
     ) {
-        $this->onQueue('communications');
+        $this->onConnection((string) config('queue.priorities.connections.communications', 'database-communications'));
+        $this->onQueue((string) config($campaignId ? 'queue.priorities.campaigns' : 'queue.priorities.communications', $campaignId ? 'campaigns' : 'communications'));
+    }
+
+    public function backoff(): array
+    {
+        return [10, 60, 300];
     }
 
     public function handle(CommunicationService $communicationService): void

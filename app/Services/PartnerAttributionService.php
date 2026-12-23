@@ -81,11 +81,13 @@ class PartnerAttributionService
             return null;
         }
 
-        $visitorKey = hash('sha256', implode('|', [
-            (string) $request->ip(),
-            (string) $request->userAgent(),
+        $ipHash = $this->ipHash($request);
+        $userAgentHash = $this->userAgentHash($request);
+        $visitorKey = hash_hmac('sha256', implode('|', [
+            $ipHash,
+            $userAgentHash,
             now()->toDateString(),
-        ]));
+        ]), $this->hashKey());
 
         $existing = PartnerReferralEvent::query()
             ->where('partner_id', $partner->id)
@@ -104,12 +106,17 @@ class PartnerAttributionService
             'user_id' => $request->user()?->id,
             'event_type' => 'visit',
             'visitor_key' => $visitorKey,
+            'anonymous_click_id' => (string) Str::uuid(),
+            'ip_hash' => $ipHash,
+            'user_agent_hash' => $userAgentHash,
             'referral_code' => $campaign?->referral_code ?? $partner->referral_code,
             'metadata' => [
                 'landing_path' => Str::limit((string) $request->input('landing_path', ''), 500, ''),
                 'user_agent_family' => Str::limit((string) $request->header('User-Agent', ''), 120, ''),
             ],
             'occurred_at' => now(),
+            'expires_at' => now()->addDays(max(1, (int) $partner->attribution_window_days)),
+            'attribution_status' => 'open',
         ]);
     }
 
@@ -120,16 +127,79 @@ class PartnerAttributionService
             ?? $request->input('partner_slug');
         $campaignCode = $request->input('partner_campaign') ?? $request->input('campaign');
 
-        return $this->attribute(
-            $user,
-            is_string($code) ? $code : null,
-            is_string($campaignCode) ? $campaignCode : null,
-            $method,
-            [
-                'discovery_source' => $request->input('discovery_source'),
-                'source' => $request->input('source'),
-            ]
-        );
+        $clickId = $request->input('partner_click_id')
+            ?? $request->input('anonymous_click_id')
+            ?? $request->cookie('narabox_partner_click');
+
+        if (is_string($clickId) && Str::isUuid($clickId)) {
+            $touch = PartnerReferralEvent::query()
+                ->with(['partner', 'campaign'])
+                ->where('anonymous_click_id', $clickId)
+                ->where('event_type', 'visit')
+                ->where('attribution_status', 'open')
+                ->where('expires_at', '>=', now())
+                ->first();
+
+            if ($touch?->partner?->isActiveAt() && (! $touch->campaign || $touch->campaign->isActiveAt())) {
+                return $this->attributeFromTouch($user, $touch, 'explicit_link', [
+                    'requested_method' => $method,
+                    'discovery_source' => $request->input('discovery_source'),
+                ]);
+            }
+        }
+
+        if (is_string($code) && trim($code) !== '') {
+            return $this->attribute(
+                $user,
+                $code,
+                is_string($campaignCode) ? $campaignCode : null,
+                $method,
+                [
+                    'discovery_source' => $request->input('discovery_source'),
+                    'source' => $request->input('source'),
+                ]
+            );
+        }
+
+        $candidates = PartnerReferralEvent::query()
+            ->with(['partner', 'campaign'])
+            ->where('event_type', 'visit')
+            ->where('attribution_status', 'open')
+            ->where('expires_at', '>=', now())
+            ->where('ip_hash', $this->ipHash($request))
+            ->latest('occurred_at')
+            ->get();
+
+        // Prefer an exact device/browser match, but allow a unique-IP-only
+        // candidate when a referred web visitor later registers in the app.
+        // Ambiguous carrier-NAT/shared-Wi-Fi traffic is never auto-assigned.
+        $sameDeviceCandidates = $candidates
+            ->where('user_agent_hash', $this->userAgentHash($request))
+            ->values();
+        $eligibleCandidates = $sameDeviceCandidates->isNotEmpty()
+            ? $sameDeviceCandidates
+            : $candidates;
+        $partnerIds = $eligibleCandidates->pluck('partner_id')->unique()->values();
+        if ($partnerIds->count() !== 1) {
+            if ($partnerIds->count() > 1) {
+                PartnerReferralEvent::query()
+                    ->whereKey($eligibleCandidates->pluck('id'))
+                    ->update(['attribution_status' => 'ambiguous']);
+            }
+
+            return null;
+        }
+
+        $touch = $eligibleCandidates->first();
+        if (! $touch?->partner?->isActiveAt() || ($touch->campaign && ! $touch->campaign->isActiveAt())) {
+            return null;
+        }
+
+        return $this->attributeFromTouch($user, $touch, 'ip_fallback', [
+            'requested_method' => $method,
+            'confidence' => 'limited',
+            'device_match' => $sameDeviceCandidates->isNotEmpty(),
+        ]);
     }
 
     public function attribute(
@@ -181,6 +251,9 @@ class PartnerAttributionService
                 'metadata' => ['attribution_id' => $attribution->id],
                 'occurred_at' => $attributedAt,
             ]);
+            // Resolved here because the administration service is only needed
+            // when a referral is really recorded.
+            app(PartnerActivityService::class)->welcomeBack($partner);
 
             return $attribution;
         });
@@ -197,5 +270,51 @@ class PartnerAttributionService
                     ->orWhere('commission_valid_until', '>=', $occurredAt);
             })
             ->first();
+    }
+
+    private function attributeFromTouch(
+        User $user,
+        PartnerReferralEvent $touch,
+        string $method,
+        array $metadata = []
+    ): ?PartnerAttribution {
+        $attribution = $this->attribute(
+            $user,
+            $touch->partner->referral_code,
+            $touch->campaign?->referral_code,
+            $method,
+            array_merge($metadata, [
+                'referral_event_id' => $touch->id,
+                'anonymous_click_id' => $touch->anonymous_click_id,
+            ])
+        );
+
+        if ($attribution && $attribution->partner_id === $touch->partner_id) {
+            $touch->update([
+                'user_id' => $user->id,
+                'attribution_status' => $method === 'ip_fallback' ? 'recovered' : 'attributed',
+            ]);
+        }
+
+        return $attribution;
+    }
+
+    private function ipHash(Request $request): string
+    {
+        $ip = strtolower(trim((string) $request->ip()));
+
+        return hash_hmac('sha256', $ip, $this->hashKey());
+    }
+
+    private function userAgentHash(Request $request): string
+    {
+        $userAgent = strtolower(trim((string) $request->userAgent()));
+
+        return hash_hmac('sha256', $userAgent, $this->hashKey());
+    }
+
+    private function hashKey(): string
+    {
+        return (string) config('app.key').':partner-attribution:v1';
     }
 }

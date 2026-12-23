@@ -26,7 +26,7 @@ You can now:
 - Access your personal dashboard
 
 <div style="text-align: center; margin: 40px 0;">
-    <a href="{{ config('app.frontend_url', 'http://localhost:3000') }}/dashboard" style="display: inline-block; background: #038C65; color: #FFFFFF; padding: 15px 40px; text-decoration: none; font-family: 'Oswald', sans-serif; font-weight: 900; text-transform: uppercase; letter-spacing: 2px; border: 3px solid #038C65;">
+    <a href="{{ app(\App\Services\FrontendUrlService::class)->url('/dashboard') }}" style="display: inline-block; background: #038C65; color: #FFFFFF; padding: 15px 40px; text-decoration: none; font-family: 'Oswald', sans-serif; font-weight: 900; text-transform: uppercase; letter-spacing: 2px; border: 3px solid #038C65;">
         Access Dashboard
     </a>
 </div>

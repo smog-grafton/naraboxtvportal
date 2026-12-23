@@ -3,15 +3,18 @@
 namespace App\Http\Controllers\Api\Creator;
 
 use App\Services\CreatorEarningsService;
+use App\Services\CreatorProgramService;
+use App\Services\WithdrawalPolicyService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class CreatorFinanceController extends CreatorBaseController
 {
     public function __construct(
-        private CreatorEarningsService $earningsService
-    ) {
-    }
+        private CreatorEarningsService $earningsService,
+        private CreatorProgramService $program,
+        private WithdrawalPolicyService $policy,
+    ) {}
 
     public function summary(Request $request): JsonResponse
     {
@@ -30,8 +33,11 @@ class CreatorFinanceController extends CreatorBaseController
                 'min_withdrawal_amount' => $settings ? (float) $settings->min_withdrawal_amount : 10000,
                 'min_withdrawal_minor' => (int) ($settings?->min_withdrawal_minor ?? 10000),
                 'max_withdrawal_minor' => $settings?->max_withdrawal_minor !== null ? (int) $settings->max_withdrawal_minor : null,
-                'creator_share_bps' => (int) ($settings?->creator_share_bps ?? 7000),
-                'subscription_pool_bps' => (int) ($settings?->subscription_pool_bps ?? 4000),
+                'creator_share_bps' => (int) $this->program->currentPlanPayload($user)['creator_share_bps'],
+                'subscription_pool_bps' => $this->program->subscriptionPoolBps(),
+                'subscription_pool_metric' => 'qualified_watch_time',
+                'current_plan' => $this->program->currentPlanPayload($user),
+                'withdrawal_policy' => $this->policy->publicPolicy('creator'),
             ],
         ]);
     }
@@ -51,22 +57,27 @@ class CreatorFinanceController extends CreatorBaseController
         $paginator = $query->paginate($perPage);
 
         $items = $paginator->getCollection()->map(function ($earning) {
-            $title = null;
+            $title = $earning->title_snapshot;
             if ($earning->earnable) {
                 $title = $earning->earnable->title ?? null;
             }
+
             return [
                 'id' => $earning->id,
                 'transaction_ref' => $earning->transaction?->transaction_ref,
+                'type' => $earning->earning_type ?? 'movie_sale',
                 'title' => $title,
                 'gross_amount' => (float) $earning->gross_amount,
                 'commission_rate' => (float) $earning->commission_rate,
                 'creator_amount' => (float) $earning->creator_amount,
                 'platform_amount' => (float) $earning->platform_amount,
                 'gross_amount_minor' => (int) ($earning->gross_amount_minor ?? $earning->gross_amount),
+                'commissionable_amount_minor' => (int) ($earning->commissionable_amount_minor ?? $earning->net_amount_minor ?? 0),
                 'creator_amount_minor' => (int) ($earning->creator_amount_minor ?? $earning->creator_amount),
                 'platform_amount_minor' => (int) ($earning->platform_amount_minor ?? $earning->platform_amount),
                 'creator_share_bps' => $earning->creator_share_bps,
+                'platform_share_bps' => $earning->platform_share_bps,
+                'qualified_watch_seconds' => $earning->qualified_watch_seconds,
                 'eligibility_status' => $earning->eligibility_status,
                 'status' => $earning->status,
                 'available_at' => $earning->available_at?->toIso8601String(),
