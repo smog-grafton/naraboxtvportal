@@ -4,7 +4,9 @@ namespace App\Services;
 
 use App\Models\MaintenanceWindow;
 use App\Models\PlatformVersionPolicy;
+use App\Models\PlayerIntro;
 use App\Models\SystemStatusMessage;
+use App\Services\Storage\LaravelAssetUrlResolver;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 
@@ -77,8 +79,30 @@ class PlatformOperationsService
                 'disabled_features' => $maintenance['affected_features'],
                 'version_policy' => $versionPolicy,
                 'cache_ttl_seconds' => 30,
+                // Only the website has a player that plays them.
+                ...($platform === 'nextjs_web' ? ['player_intros' => $this->playerIntros()] : []),
             ];
         });
+    }
+
+    /**
+     * Every intro still to play, in order of precedence. The dates go along so
+     * the website changes over on time, even with a page that was opened before.
+     */
+    public function playerIntros(): array
+    {
+        $assets = app(LaravelAssetUrlResolver::class);
+
+        return PlayerIntro::query()->lineup()->get()->map(fn (PlayerIntro $intro) => [
+            'id' => $intro->id,
+            'revision' => $intro->revision,
+            'name' => $intro->name,
+            'built_in' => $intro->built_in,
+            'video_url' => $assets->publicUrl($intro->video_path),
+            'video_url_small' => $assets->publicUrl($intro->video_path_small),
+            'starts_at' => $intro->starts_at?->toIso8601String(),
+            'ends_at' => $intro->ends_at?->toIso8601String(),
+        ])->all();
     }
 
     public function maintenanceWindows(string $platform): Collection

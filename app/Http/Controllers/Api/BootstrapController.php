@@ -22,7 +22,7 @@ class BootstrapController extends Controller
         $build = (int) $request->header('X-NaraBox-Build', (string) ($validated['build'] ?? 0));
         $payload = $operations->bootstrap((string) $platform, $build, $version);
         $payload['catalog_policy'] = app(\App\Services\CatalogVisibilityService::class)->clientPolicy();
-        $etag = '"'.sha1(json_encode([$payload['revision'], $payload['platform'], $payload['version_policy'], $payload['maintenance'], $payload['catalog_policy']])).'"';
+        $etag = '"'.sha1(json_encode([$payload['revision'], $payload['platform'], $payload['version_policy'], $payload['maintenance'], $payload['catalog_policy'], $payload['player_intros'] ?? null])).'"';
 
         if ($request->header('If-None-Match') === $etag) {
             return response()->json(null, 304)->header('ETag', $etag)->header('Cache-Control', 'private, max-age=30');
