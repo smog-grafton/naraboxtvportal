@@ -80,7 +80,7 @@ class PlatformOperationsService
                 'version_policy' => $versionPolicy,
                 'cache_ttl_seconds' => 30,
                 // Only the website has a player that plays them.
-                ...($platform === 'nextjs_web' ? ['player_intros' => $this->playerIntros()] : []),
+                ...($platform === 'nextjs_web' ? $this->playerIntros() : []),
             ];
         });
     }
@@ -88,21 +88,25 @@ class PlatformOperationsService
     /**
      * Every intro still to play, in order of precedence. The dates go along so
      * the website changes over on time, even with a page that was opened before.
+     * Without the field the website uses its own schedule, so an intro problem
+     * (the table isn't there yet, say) never takes the whole feed down.
      */
-    public function playerIntros(): array
+    private function playerIntros(): array
     {
-        $assets = app(LaravelAssetUrlResolver::class);
+        return rescue(function (): array {
+            $assets = app(LaravelAssetUrlResolver::class);
 
-        return PlayerIntro::query()->lineup()->get()->map(fn (PlayerIntro $intro) => [
-            'id' => $intro->id,
-            'revision' => $intro->revision,
-            'name' => $intro->name,
-            'built_in' => $intro->built_in,
-            'video_url' => $assets->publicUrl($intro->video_path),
-            'video_url_small' => $assets->publicUrl($intro->video_path_small),
-            'starts_at' => $intro->starts_at?->toIso8601String(),
-            'ends_at' => $intro->ends_at?->toIso8601String(),
-        ])->all();
+            return ['player_intros' => PlayerIntro::query()->lineup()->get()->map(fn (PlayerIntro $intro) => [
+                'id' => $intro->id,
+                'revision' => $intro->revision,
+                'name' => $intro->name,
+                'built_in' => $intro->built_in,
+                'video_url' => $assets->publicUrl($intro->video_path),
+                'video_url_small' => $assets->publicUrl($intro->video_path_small),
+                'starts_at' => $intro->starts_at?->toIso8601String(),
+                'ends_at' => $intro->ends_at?->toIso8601String(),
+            ])->all()];
+        }, []);
     }
 
     public function maintenanceWindows(string $platform): Collection

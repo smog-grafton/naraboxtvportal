@@ -75,6 +75,19 @@ class PlayerIntroTest extends TestCase
         $response->assertOk()->assertJsonPath('data.player_intros', []);
     }
 
+    public function test_the_feed_survives_a_missing_table(): void
+    {
+        PlayerIntro::addGlobalScope('gone', fn ($query) => $query->from('player_intros_not_migrated_yet'));
+        try {
+            $this->getJson('/api/v1/bootstrap?platform=nextjs_web')->assertOk()
+                ->assertJsonPath('data.platform', 'nextjs_web')
+                ->assertJsonMissingPath('data.player_intros');
+        } finally {
+            PlayerIntro::clearBootedModels();
+            PlayerIntro::setAllGlobalScopes([]);
+        }
+    }
+
     public function test_an_intro_needs_a_video_and_sensible_dates(): void
     {
         foreach ([
