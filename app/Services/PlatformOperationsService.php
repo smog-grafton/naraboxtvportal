@@ -103,6 +103,8 @@ class PlatformOperationsService
                 'built_in' => $intro->built_in,
                 'video_url' => $assets->publicUrl($intro->video_path),
                 'video_url_small' => $assets->publicUrl($intro->video_path_small),
+                'plays_before' => $intro->plays_before,
+                'frequency' => $intro->frequency,
                 'starts_at' => $intro->starts_at?->toIso8601String(),
                 'ends_at' => $intro->ends_at?->toIso8601String(),
             ])->all()];

@@ -2,12 +2,15 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\PlayerIntroResource;
 use App\Filament\Resources\PlayerIntroResource\Pages\CreatePlayerIntro;
 use App\Filament\Resources\PlayerIntroResource\Pages\EditPlayerIntro;
 use App\Filament\Resources\PlayerIntroResource\Pages\ListPlayerIntros;
+use App\Models\Permission;
 use App\Models\PlayerIntro;
 use App\Models\Role;
 use App\Models\User;
+use App\Support\AdminPermissionRegistry;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -106,9 +109,7 @@ class PlayerIntroTest extends TestCase
     public function test_an_admin_schedules_an_intro_in_kampala_time(): void
     {
         $this->travelTo(Carbon::parse('2027-01-02 09:00:00', 'UTC'));
-        $role = Role::query()->firstOrCreate(['name' => 'admin'], ['display_name' => 'Administrator']);
-        $this->actingAs(User::factory()->create(['role_id' => $role->id]));
-        Filament::setCurrentPanel(Filament::getPanel('admin'));
+        $this->signIn('admin');
 
         $newYear = PlayerIntro::query()->where('built_in', 'new_year_2027')->sole();
         $standard = PlayerIntro::query()->where('built_in', 'standard')->sole();
@@ -131,5 +132,109 @@ class PlayerIntroTest extends TestCase
             ->call('save')
             ->assertHasNoFormErrors();
         $this->assertTrue($standard->is(PlayerIntro::playing()));
+    }
+
+    public function test_an_intro_can_be_kept_to_films_or_episodes_and_shown_less_often(): void
+    {
+        $this->travelTo(Carbon::parse('2027-02-01 12:00:00', 'UTC'));
+        $films = PlayerIntro::query()->create([
+            'name' => 'Premiere week', 'built_in' => 'new_year_2027', 'plays_before' => 'movies', 'frequency' => 'day',
+            'starts_at' => '2027-02-01 00:00:00', 'ends_at' => '2027-02-08 00:00:00',
+        ]);
+        $standard = PlayerIntro::query()->where('built_in', 'standard')->sole();
+
+        $this->assertTrue($films->is(PlayerIntro::playing('movies')));
+        $this->assertTrue($standard->is(PlayerIntro::playing('episodes')));
+        $this->getJson('/api/v1/bootstrap?platform=nextjs_web')->assertOk()
+            ->assertJsonPath('data.player_intros.0.plays_before', 'movies')
+            ->assertJsonPath('data.player_intros.0.frequency', 'day')
+            ->assertJsonPath('data.player_intros.1.plays_before', 'all')
+            ->assertJsonPath('data.player_intros.1.frequency', 'always');
+
+        $this->signIn('admin');
+        Livewire::test(ListPlayerIntros::class)
+            ->assertTableColumnStateSet('status', 'Playing now', $films)
+            ->assertTableColumnStateSet('status', 'Playing now', $standard);
+        Livewire::test(EditPlayerIntro::class, ['record' => $films->getRouteKey()])
+            ->set('data.plays_before', 'episodes')
+            ->set('data.frequency', 'visit')
+            ->call('save')
+            ->assertHasNoFormErrors();
+        $this->assertSame(['episodes', 'visit'], [$films->refresh()->plays_before, $films->frequency]);
+    }
+
+    public function test_the_switch_in_the_list_reaches_the_website(): void
+    {
+        $this->travelTo(Carbon::parse('2027-01-02 09:00:00', 'UTC'));
+        $newYear = PlayerIntro::query()->where('built_in', 'new_year_2027')->sole();
+        $this->assertSame(['new_year_2027', 'standard'], $this->lineup());
+
+        $admin = $this->signIn('admin');
+        Livewire::test(ListPlayerIntros::class)
+            ->call('updateTableColumnState', 'is_active', (string) $newYear->getKey(), false)
+            ->assertTableColumnStateSet('status', 'Off', $newYear->refresh());
+
+        $this->assertSame(['standard'], $this->lineup());
+        $this->assertSame(2, $newYear->revision);
+        $this->assertDatabaseHas('operational_audit_logs', [
+            'event' => 'PlayerIntro.updated', 'auditable_id' => (string) $newYear->getKey(), 'actor_id' => $admin->id,
+        ]);
+
+        Livewire::test(ListPlayerIntros::class)->call('updateTableColumnState', 'is_active', (string) $newYear->getKey(), true);
+        $this->assertSame(['new_year_2027', 'standard'], $this->lineup());
+    }
+
+    public function test_staff_who_may_only_look_cannot_use_the_switch(): void
+    {
+        $newYear = PlayerIntro::query()->where('built_in', 'new_year_2027')->sole();
+        $this->signIn('intro_viewer', [AdminPermissionRegistry::ACCESS_ADMIN, AdminPermissionRegistry::resourcePermission(PlayerIntroResource::class, 'view')]);
+
+        Livewire::test(ListPlayerIntros::class)
+            ->assertCanSeeTableRecords([$newYear])
+            ->call('updateTableColumnState', 'is_active', (string) $newYear->getKey(), false);
+
+        $this->assertTrue($newYear->refresh()->is_active);
+    }
+
+    public function test_the_preview_plays_ready_made_and_uploaded_intros(): void
+    {
+        config(['app.frontend_url' => 'https://naraboxtv.test']);
+        $this->signIn('admin');
+        $newYear = PlayerIntro::query()->where('built_in', 'new_year_2027')->sole();
+        $uploaded = PlayerIntro::query()->create(['name' => 'Easter', 'video_path' => 'https://cdn.example.com/easter.mp4']);
+
+        Livewire::test(ListPlayerIntros::class)
+            ->mountTableAction('preview', $newYear)
+            ->assertSeeHtml('src="https://naraboxtv.test/assets/video/intros/new-year-2027-v1-1080.mp4"')
+            ->unmountTableAction()
+            ->mountTableAction('preview', $uploaded)
+            ->assertSeeHtml('src="https://cdn.example.com/easter.mp4"');
+
+        config(['app.frontend_url' => null]);
+        Livewire::test(ListPlayerIntros::class)
+            ->mountTableAction('preview', $newYear)
+            ->assertSee('This video has no address yet');
+    }
+
+    public function test_every_ready_made_intro_can_be_previewed(): void
+    {
+        config(['app.frontend_url' => 'https://naraboxtv.test']);
+        foreach (array_keys(PlayerIntro::BUILT_IN) as $key) {
+            $this->assertNotNull((new PlayerIntro(['built_in' => $key]))->previewUrl(), $key);
+        }
+    }
+
+    /** @param array<int, string> $permissions */
+    private function signIn(string $role, array $permissions = []): User
+    {
+        $role = Role::query()->firstOrCreate(['name' => $role], ['display_name' => $role]);
+        foreach ($permissions as $permission) {
+            $role->permissions()->syncWithoutDetaching(Permission::query()->firstOrCreate(['name' => $permission], ['display_name' => $permission, 'group' => 'Tests'])->id);
+        }
+        $user = User::factory()->create(['role_id' => $role->id]);
+        $this->actingAs($user);
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+
+        return $user;
     }
 }

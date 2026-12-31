@@ -3,6 +3,8 @@
 namespace App\Models;
 
 use App\Models\Concerns\AuditsOperationalChanges;
+use App\Services\FrontendUrlService;
+use App\Services\Storage\LaravelAssetUrlResolver;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
@@ -24,8 +26,33 @@ class PlayerIntro extends Model
         'new_year_2027' => 'Happy New Year 2027',
     ];
 
+    /** Where the website keeps them (lib/player/intro.ts there). Used by the preview. */
+    private const BUILT_IN_FILES = [
+        'standard' => '/assets/video/intros/narabox-v1-1080.mp4',
+        'new_year_2027' => '/assets/video/intros/new-year-2027-v1-1080.mp4',
+    ];
+
+    public const PLAYS_BEFORE = [
+        'all' => 'Films and episodes',
+        'movies' => 'Films only',
+        'episodes' => 'Episodes only',
+    ];
+
+    /** How often one viewer sees it. */
+    public const FREQUENCIES = [
+        'always' => 'Every time',
+        'visit' => 'Once per visit',
+        'day' => 'Once a day',
+    ];
+
+    protected $attributes = [
+        'plays_before' => 'all',
+        'frequency' => 'always',
+        'is_active' => true,
+    ];
+
     protected $fillable = [
-        'name', 'built_in', 'video_path', 'video_path_small',
+        'name', 'built_in', 'video_path', 'video_path_small', 'plays_before', 'frequency',
         'starts_at', 'ends_at', 'is_active', 'revision', 'created_by', 'updated_by',
     ];
 
@@ -70,9 +97,23 @@ class PlayerIntro extends Model
             ->orderByDesc('id');
     }
 
-    public static function playing(): ?self
+    /** The intro that opens a film (`movies`) or an episode (`episodes`) right now. */
+    public static function playing(string $before = 'movies'): ?self
     {
-        return static::query()->lineup()->get()->first(fn (PlayerIntro $intro) => $intro->hasStarted());
+        return static::query()->lineup()->whereIn('plays_before', ['all', $before])->get()
+            ->first(fn (PlayerIntro $intro) => $intro->hasStarted());
+    }
+
+    /** The full-size video, wherever it is kept. Null when its address can't be worked out. */
+    public function previewUrl(): ?string
+    {
+        if ($this->built_in) {
+            $file = self::BUILT_IN_FILES[$this->built_in] ?? null;
+
+            return $file ? rescue(fn () => app(FrontendUrlService::class)->url($file)) : null;
+        }
+
+        return app(LaravelAssetUrlResolver::class)->publicUrl($this->video_path);
     }
 
     public function hasStarted(): bool
